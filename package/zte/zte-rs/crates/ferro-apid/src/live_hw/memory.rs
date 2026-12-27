@@ -10,10 +10,28 @@ use zte_sys::json::JsonWriter;
 
 use crate::snapshot::resolve_in_sysroot;
 
+// ZX27913x node names identify the pool, never its size or presence. Do
+// not export physical addresses or silently discard unknown reservations.
+const POOLS: [&str; 8] = ["bmu", "se_hash", "idm", "ipsec", "woe_ddr", "tcf", "secmon", "other"];
+
+fn pool_index(name: &str) -> usize {
+    match name {
+        "bmu-reserved-memory" | "bmu" => 0,
+        "se-hash-reserved-memory" | "se" => 1,
+        "idm-reserved-memory" | "idm" => 2,
+        "buffer@8f800000" => 3,
+        "buffer@93000000" => 4,
+        "buffer@95000000" => 5,
+        "buffer@9ff70000" => 6,
+        _ => 7,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryLayout {
     pub physical_kb: Option<u64>,
     pub hw_reserved_kb: Option<u64>,
+    pool_bytes: [u64; POOLS.len()],
 }
 
 impl MemoryLayout {
@@ -39,6 +57,9 @@ impl MemoryLayout {
                 .hw_reserved_kb
                 .filter(|&kb| kb <= physical - visible_kb);
         }
+        if layout.hw_reserved_kb.is_none() {
+            layout.pool_bytes.fill(0);
+        }
         layout
     }
 
@@ -51,6 +72,15 @@ impl MemoryLayout {
                 Some(kb) => w.kv_u64(key, kb),
                 None => w.kv_null(key),
             }
+        }
+        if self.hw_reserved_kb.is_some() {
+            w.key_obj("hw_pools_kb");
+            for (name, bytes) in POOLS.iter().zip(self.pool_bytes) {
+                if bytes >= 1024 {
+                    w.kv_u64(name, bytes / 1024);
+                }
+            }
+            w.end_obj();
         }
     }
 }
@@ -79,18 +109,26 @@ fn read_tree(dt: &Path) -> Option<MemoryLayout> {
     // ZX27913x uses two 32-bit cells for addresses and sizes.
     let addr = cell_bytes(dt, "#address-cells", 8)?;
     let size = cell_bytes(dt, "#size-cells", 8)?;
-    let physical = total_kb(dt, addr, size, false)?;
+    let physical = total_kb(dt, addr, size, None)?;
+    let mut pool_bytes = [0; POOLS.len()];
     let reserved = dt.join("reserved-memory");
     let hw_reserved_kb = cell_bytes(&reserved, "#address-cells", addr)
         .zip(cell_bytes(&reserved, "#size-cells", size))
-        .and_then(|(a, s)| total_kb(&reserved, a, s, true));
+        .and_then(|(a, s)| total_kb(&reserved, a, s, Some(&mut pool_bytes)));
     Some(MemoryLayout {
         physical_kb: Some(physical),
         hw_reserved_kb,
+        pool_bytes,
     })
 }
 
-fn total_kb(dir: &Path, addr: usize, size: usize, reserved: bool) -> Option<u64> {
+fn total_kb(
+    dir: &Path,
+    addr: usize,
+    size: usize,
+    mut pools: Option<&mut [u64; POOLS.len()]>,
+) -> Option<u64> {
+    let reserved = pools.is_some();
     let mut total = 0u64;
     for entry in fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -112,6 +150,7 @@ fn total_kb(dir: &Path, addr: usize, size: usize, reserved: bool) -> Option<u64>
         }
         // Fixed allocations use address/length tuples; dynamic pools use size
         // alone. A reg property always wins, even if both are present.
+        let before = total;
         match fs::read(node.join("reg")) {
             Ok(reg) if !reg.is_empty() && reg.len() % (addr + size) == 0 => {
                 for region in reg.chunks_exact(addr + size) {
@@ -126,6 +165,9 @@ fn total_kb(dir: &Path, addr: usize, size: usize, reserved: bool) -> Option<u64>
                 total = total.checked_add(number(&raw)?)?;
             }
             _ => return None,
+        }
+        if let Some(values) = pools.as_deref_mut() {
+            values[pool_index(&name.to_string_lossy())] += total - before;
         }
     }
     (total >= 1024).then_some(total / 1024)

@@ -1383,6 +1383,72 @@ pub fn handle_services_lan(sysroot: Option<&Path>, board: &BoardCapabilities) ->
     HttpResponse::json(200, w.into_string())
 }
 
+// dnsmasq 2.93: CACHESIZ is also the minimum with DNSSEC validation.
+const DNS_DEFAULT_CACHE: &str = "150";
+const DNS_STALE_WINDOW_SEC: u64 = 60;
+
+fn dnssec_enabled(section: &UciSection) -> bool {
+    // OpenWrt config_get_bool also accepts the "enabled" spelling.
+    section.opt_bool("dnssec", false) || section.opt("dnssec") == Some("enabled")
+}
+
+fn dns_cache_update(body: &str) -> Result<(Option<u64>, Option<bool>), &'static str> {
+    use ferro_common::json::JsonValue;
+
+    // Parse the entire object: a missing field preserves the existing value, but
+    // malformed, duplicate or misspelled keys must not silently become "missing".
+    let json = JsonValue::parse(body).map_err(|_| "DNS 设置格式无效")?;
+    let mut size = None;
+    let mut enabled = None;
+    for (key, value) in json.as_obj().ok_or("DNS 设置须为对象")? {
+        match key.as_str() {
+            "action" if value.as_str() == Some("update_dns") => {}
+            "optimistic_cache" => {
+                enabled = Some(value.as_bool().ok_or("DNS 极速缓存开关须为布尔值")?);
+            }
+            "cachesize" => {
+                let n = match value {
+                    JsonValue::Str(s) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+                    _ => value.as_u64(),
+                };
+                size = Some(n.filter(|n| *n <= 100_000).ok_or("缓存容量须为 0 至 100000 的整数")?);
+            }
+            "servers" if value.is_null() || value.as_str().is_some()
+                || value.as_array().is_some_and(|a| a.iter().all(|s| s.as_str().is_some())) => {}
+            "noresolv" | "rebind_protection" | "force_override" | "override_managed"
+                if extract_json_bool_flex(body, key).is_some() => {}
+            _ => return Err("未知或无效的 DNS 设置"),
+        }
+    }
+    Ok((size, enabled))
+}
+
+fn validate_dns_cache(size: Option<&str>, enabled: bool, dnssec: bool) -> Result<u64, &'static str> {
+    let size = size.unwrap_or(DNS_DEFAULT_CACHE).parse::<u64>().map_err(|_| "缓存容量无效")?;
+    if dnssec && size < 150 {
+        return Err("启用 DNSSEC 时缓存容量至少为 150 条");
+    }
+    if enabled && size == 0 {
+        return Err("开启 DNS 极速缓存需要非零缓存容量");
+    }
+    Ok(size)
+}
+
+// Test the exact bounded cache arguments against the installed parser *before*
+// either transaction writes UCI. Bare --test does not read generated UCI options.
+fn dns_cache_test_live(size: u64, enabled: bool) -> bool {
+    let size_arg = format!("--cache-size={size}");
+    let stale_arg = format!("--use-stale-cache={DNS_STALE_WINDOW_SEC}");
+    let mut args = vec!["--test", &size_arg];
+    if enabled {
+        args.push(&stale_arg);
+    }
+    matches!(
+        crate::live_hw::run_cmd_capture_timeout("/usr/sbin/dnsmasq", &args, 5_000),
+        Ok((0, _, _))
+    )
+}
+
 pub fn handle_services_dns_get(
     sysroot: Option<&Path>,
     tx_state_dir: &Path,
@@ -1409,7 +1475,11 @@ pub fn handle_services_dns_get(
         .get("cachesize")
         .map(|s| s.as_str())
         .or_else(|| dnsmasq.and_then(|d| d.opt("cachesize")))
-        .unwrap_or("1500");
+        .unwrap_or(DNS_DEFAULT_CACHE);
+    let optimistic_cache = staged_cfg
+        .get("optimistic_cache")
+        .map(|v| v == "1")
+        .unwrap_or_else(|| dnsmasq.is_some_and(|d| d.opt_bool("optimistic_cache", false)));
     let rebind_protection = staged_cfg
         .get("rebind_protection")
         .map(|v| matches!(v.as_str(), "1" | "true"))
@@ -1457,6 +1527,9 @@ pub fn handle_services_dns_get(
         w.kv_str("managed_by", mgr);
     }
     w.kv_str("cachesize", cachesize);
+    w.kv_bool("optimistic_cache", optimistic_cache);
+    w.kv_u64("stale_window_sec", DNS_STALE_WINDOW_SEC);
+    w.kv_bool("dnssec", dnsmasq.is_some_and(dnssec_enabled));
     w.kv_bool("rebind_protection", rebind_protection);
     w.kv_bool("noresolv", noresolv);
     w.key_arr("servers");
@@ -1762,7 +1835,10 @@ pub fn handle_services_dns_post(
             }
         }
     } else {
-        let cachesize = extract_json_u64_flex(body, "cachesize");
+        let (cachesize, optimistic_cache) = match dns_cache_update(body) {
+            Ok(values) => values,
+            Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", e, request_id),
+        };
         let rebind = extract_json_bool_flex(body, "rebind_protection");
         let servers = extract_json_string_list(body, "servers");
         let noresolv_explicit = extract_json_bool_flex(body, "noresolv");
@@ -1858,7 +1934,22 @@ pub fn handle_services_dns_post(
             };
             let sec = &mut doc.sections[dm_idx];
             if let Some(cs) = cachesize {
-                sec.set_option("cachesize", &cs.min(100_000).to_string());
+                sec.set_option("cachesize", &cs.to_string());
+            }
+            if let Some(enabled) = optimistic_cache {
+                sec.set_option("optimistic_cache", if enabled { "1" } else { "0" });
+            }
+            let enabled = optimistic_cache
+                .unwrap_or_else(|| dnsmasq_sec.is_some_and(|d| d.opt_bool("optimistic_cache", false)));
+            let dnssec = dnsmasq_sec.is_some_and(dnssec_enabled);
+            let size = match validate_dns_cache(sec.get_option("cachesize"), enabled, dnssec) {
+                Ok(n) => n,
+                Err(e) => return HttpResponse::error_json(400, "VALIDATION_ERROR", e, request_id),
+            };
+            if live && !dns_cache_test_live(size, enabled) {
+                return HttpResponse::error_json(
+                    409, "DNS_CONFIG_REJECTED", "dnsmasq 配置预检失败，原设置已保留", request_id,
+                );
             }
             if let Some(rb) = rebind {
                 sec.set_option("rebind_protection", if rb { "1" } else { "0" });
@@ -1876,6 +1967,11 @@ pub fn handle_services_dns_post(
             }
 
             let is_class_a = effective_noresolv == Some(true) || force_override;
+            let reload = || if live {
+                run_reload_cmds_live(&[("/etc/init.d/dnsmasq", &["reload"])])
+            } else {
+                Ok(())
+            };
             let bundle = TxBundle::new("dhcp_dns_core")
                 .with_file(TxFileChange::uci(
                     "dhcp",
@@ -1889,7 +1985,7 @@ pub fn handle_services_dns_post(
                     sysroot_opt,
                     &bundle,
                     |f| validate_dhcp_uci(f, sysroot_opt),
-                    || if live { reload_dhcp_dns_live(false) } else { Ok(()) },
+                    reload,
                 ) {
                     Ok(tx) => tx_commit = Some(tx),
                     Err(e) => return e.to_http_response(request_id),
@@ -1898,7 +1994,7 @@ pub fn handle_services_dns_post(
                 sysroot_opt,
                 &bundle,
                 |f| validate_dhcp_uci(f, sysroot_opt),
-                || if live { reload_dhcp_dns_live(false) } else { Ok(()) },
+                reload,
             ) {
                 return e.to_http_response(request_id);
             }
@@ -1907,7 +2003,17 @@ pub fn handle_services_dns_post(
             let path = tx_state_dir.join("dns_settings.tsv");
             let mut map = load_tsv_map(&path);
             if let Some(cs) = cachesize {
-                map.insert("cachesize".to_string(), cs.min(100_000).to_string());
+                map.insert("cachesize".to_string(), cs.to_string());
+            }
+            if let Some(enabled) = optimistic_cache {
+                map.insert("optimistic_cache".to_string(), if enabled { "1" } else { "0" }.into());
+            }
+            if let Err(e) = validate_dns_cache(
+                map.get("cachesize").map(String::as_str),
+                map.get("optimistic_cache").is_some_and(|v| v == "1"),
+                false,
+            ) {
+                return HttpResponse::error_json(400, "VALIDATION_ERROR", e, request_id);
             }
             if let Some(rb) = rebind {
                 map.insert("rebind_protection".to_string(), if rb { "1" } else { "0" }.to_string());
@@ -3785,6 +3891,108 @@ mod tests {
     use super::super::shared::{make_post, resp_body, tmp_dir};
     use super::*;
     use zte_sys::libc_ffi::monotonic_ms;
+
+    #[test]
+    fn dns_cache_toggle_preserves_managed_upstreams_and_other_instances() {
+        let root = tmp_dir("dns_cache_uci");
+        let state = root.join("run/zwrt/tx");
+        let path = root.join("etc/config/dhcp");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(&path, "\
+config dnsmasq
+\toption confdir '/etc/ipsec-gw/dnsmasq.d'
+\toption cachesize '4096'
+\toption min_cache_ttl '15'
+\tlist server '10.0.0.53'
+config dnsmasq 'guest'
+\toption cachesize '0'
+").unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let get = || resp_body(&handle_services_dns_get(Some(&root), &state, &board));
+        let post = |body| handle_services_dns_post(
+            &make_post("/api/services/dns", body), &state, &board, "dns-cache",
+        );
+        assert!(get().contains(r#""optimistic_cache":false"#));
+        assert!(get().contains(r#""stale_window_sec":60"#));
+        assert_eq!(post(r#"{"action":"update_dns","optimistic_cache":true}"#).status, 200);
+        assert!(get().contains(r#""optimistic_cache":true"#));
+        assert!(get().contains(r#""cachesize":"4096""#));
+        assert_eq!(post(r#"{"cachesize":"2048"}"#).status, 200);
+        let cfg = parse_uci_file(&path);
+        assert_eq!(cfg[0].opt("optimistic_cache"), Some("1"));
+        assert_eq!(cfg[0].opt("min_cache_ttl"), Some("15"));
+        assert_eq!(cfg[0].lists["server"], ["10.0.0.53"]);
+        assert_eq!(cfg[1].opt("optimistic_cache"), None);
+        assert_eq!(cfg[1].opt("cachesize"), Some("0"));
+        let before = fs::read(&path).unwrap();
+        assert_eq!(post(r#"{"servers":[],"optimistic_cache":false}"#).status, 409);
+        assert_eq!(post(r#"{"cachesize":0}"#).status, 400);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(post(r#"{"optimistic_cache":false}"#).status, 200);
+        assert!(get().contains(r#""optimistic_cache":false"#));
+        assert!(get().contains(r#""cachesize":"2048""#));
+        assert!(!root.join("tmp/ferro-net-tx/manifest.json").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dns_cache_rejects_invalid_values_without_writes() {
+        let root = tmp_dir("dns_cache_validation");
+        let path = root.join("etc/config/dhcp");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "config dnsmasq\n\toption dnssec '1'\n\toption cachesize '2000'\n";
+        fs::write(&path, original).unwrap();
+        let board = BoardCapabilities::g100s_17n3();
+        let post = |body| handle_services_dns_post(
+            &make_post("/api/services/dns", body), &root, &board, "dns-validation",
+        );
+        for input in [
+            r#"{"optimistic_cache":"true"}"#,
+            r#"{"optimistic_cache":1}"#,
+            r#"{"optimistic_cache":null}"#,
+            r#"{"optimistic_cache":[]}"#,
+            r#"{"optimistic_cache":true,"optimistic_cache":false}"#,
+            r#"{"optimistic_cache":true,"stale_window_sec":0}"#,
+            r#"{"optimistic_cache":true,"use-stale-cache":-1}"#,
+            r#"{"cachesize":"2000\nuse-stale-cache=0"}"#,
+            r#"{"cachesize":"-1"}"#,
+            r#"{"cachesize":-1}"#,
+            r#"{"cachesize":150.5}"#,
+            r#"{"cachesize":100001}"#,
+            r#"{"cachesize":null}"#,
+            r#"{"cachesize":149}"#,
+            r#"{"cachesize":0,"optimistic_cache":false}"#,
+            r#"{"servers":[false],"optimistic_cache":true}"#,
+            r#"{"optimistic_cache":true"#,
+        ] {
+            assert_eq!(post(input).status, 400, "{input}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        assert_eq!(post(r#"{"cachesize":150,"optimistic_cache":true}"#).status, 200);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dns_cache_offline_staging_honors_zero_and_omitted_fields() {
+        let state = tmp_dir("dns_cache_staged");
+        let board = BoardCapabilities::g100s_17n3();
+        let get = || resp_body(&handle_services_dns_get(Some(&state), &state, &board));
+        let post = |body| handle_services_dns_post(
+            &make_post("/api/services/dns", body), &state, &board, "dns-staged",
+        );
+        assert!(get().contains(r#""cachesize":"150""#));
+        assert_eq!(post(r#"{"cachesize":0}"#).status, 200);
+        assert_eq!(post(r#"{"optimistic_cache":true}"#).status, 400);
+        assert!(get().contains(r#""optimistic_cache":false"#));
+        assert_eq!(post(r#"{"optimistic_cache":true,"cachesize":"2000"}"#).status, 200);
+        assert_eq!(post(r#"{"rebind_protection":true}"#).status, 200);
+        assert!(get().contains(r#""optimistic_cache":true"#));
+        assert_eq!(post(r#"{"optimistic_cache":false,"cachesize":0}"#).status, 200);
+        assert!(get().contains(r#""optimistic_cache":false"#));
+        assert!(get().contains(r#""cachesize":"0""#));
+        fs::remove_dir_all(&state).unwrap();
+    }
 
     #[test]
     fn services_mutators_work_in_isolated_sysroot() {

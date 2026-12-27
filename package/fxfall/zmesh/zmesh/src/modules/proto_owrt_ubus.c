@@ -1781,6 +1781,8 @@ static bool parse_uci_wireless(struct owrt_peer *p, struct zmesh_node_ir *nd,
 	p->uci_sec_5g[0] = '\0';
 	p->ap_if_2g[0] = '\0';
 	p->ap_if_5g[0] = '\0';
+	/* Drop queued PHY polls from the previous AP selection too. */
+	p->ask_chans = 0U;
 	p->uci_wireless_done = true;
 	p->sync_uci_fresh = true;
 
@@ -1952,9 +1954,16 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			if (mode[0] && strcmp(mode, "ap") != 0)
 				continue;
 			if (owrt_is_mlo_iface(sec, ifn, icb, ice) ||
-			    owrt_is_mlo_iface(sec, ifn, eb, ee))
+			    owrt_is_mlo_iface(sec, ifn, eb, ee)) {
+				if (uci_sec && sec[0] && !strcmp(sec, uci_sec))
+					uci_sec[0] = '\0';
 				continue;
+			}
 			best = uci_sec && sec[0] && strcmp(sec, uci_sec) == 0;
+			/* Status often omits MLD markers. It may resolve a UCI-selected
+			 * interface, never reinstate a section that UCI filtered out. */
+			if (uci_sec && p->uci_wireless_done && !best)
+				continue;
 			if (!best && (best_if[0] || best_sec[0] || best_ssid[0]))
 				continue;
 			(void)snprintf(best_sec, sizeof(best_sec), "%s", sec);
@@ -1964,7 +1973,7 @@ static void parse_wifi_status(struct owrt_peer *p, struct zmesh_node_ir *nd,
 			if (best && !best_if[0])
 				(void)snprintf(best_if, sizeof(best_if), "%s", old_if[b]);
 		}
-		if (uci_sec && !uci_sec[0])
+		if (uci_sec && !p->uci_wireless_done && !uci_sec[0])
 			(void)snprintf(uci_sec, sizeof(p->uci_sec_2g), "%s", best_sec);
 		if (ap_if && up && !dis)
 			(void)snprintf(ap_if, sizeof(p->ap_if_2g), "%s", best_if);
@@ -3051,6 +3060,7 @@ static void handle_rpc_response(struct owrt_peer *p,
 		for (b = 0U; b < 2U; ++b) {
 			/* iwinfo has the channels of the phy, not which of its radios has them */
 			if (!p->uci_dev[b][0] || p->uci_shared[b] ||
+			    (p->uci_wireless_done && !(b ? p->uci_sec_5g[0] : p->uci_sec_2g[0])) ||
 			    host->now_ms < p->next_chans_ms[b])
 				continue;
 			p->ask_chans |= (uint8_t)(1U << b);

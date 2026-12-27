@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.0 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
+// FerroOS 6.1.1 Intranet Services — Symmetrical Navigation, Zero Collapsibles, Strict Table Alignment
 
 import {
   fmtBytes, fmtDuration, fmtTimestamp, h, copyText, clearEl,
@@ -416,8 +416,20 @@ async function renderDhcp(c, rel, vs) {
 async function renderDns(c, rel, vs) {
   const d = await c.api.get(API.dns);
   let hosts = [...arr(d.hosts || d.custom_hosts || d.domains)], srvs = [...arr(d.servers)], dnsDirty = false;
-  const csI = num(d.cachesize ?? 1500, 0, 50000), nrC = chk(asB(d.noresolv)), rbC = chk(d.rebind_protection !== false);
-  const newI = inp('', '输入上游 DNS（如 223.5.5.5 或 1.1.1.1#53），回车添加'), sH = rw();
+  const initialSize = d.cachesize ?? 150;
+  const csI = num(initialSize, d.dnssec ? 150 : 0, 50000), nrC = chk(asB(d.noresolv)), rbC = chk(d.rebind_protection !== false);
+  const newI = inp('', '输入上游 DNS 地址，按回车添加'), sH = rw();
+  const supportsStale = typeof d.optimistic_cache === 'boolean' && d.stale_window_sec === 60;
+  const fast = chk(d.optimistic_cache === true, { class: 'apple-switch', role: 'switch',
+    'aria-label': 'DNS 极速缓存', disabled: !supportsStale || isRep(c) });
+  let suggested = false;
+  on(csI, 'input', () => { suggested = false; });
+  on(fast, 'change', () => {
+    if (fast.disabled) return;
+    if (fast.checked && csI.value === '0') { csI.value = '2000'; suggested = true; }
+    else if (!fast.checked && suggested) { csI.value = '0'; suggested = false; }
+    dnsDirty = true;
+  });
 
   const upstream = el('span', 'mono t-caption');
   function paintS() {
@@ -453,24 +465,42 @@ async function renderDns(c, rel, vs) {
     onSubmit: async (ev) => {
       ev.preventDefault(); if (!gW(c)) return;
       const p = tr(newI.value); if (p && !addS(p) && !srvs.includes(p)) return;
+      if (svB.disabled) return;
       const cs = Number(csI.value);
-      if (srvs.some((s) => !isDns(s)) || !Number.isInteger(cs) || cs < 0 || cs > 50000) return msg(c, 'DNS 参数无效（缓存范围 0 ~ 50000）', 'warn');
-      if (nrC.checked && !srvs.some((s) => !s.startsWith('/'))) return msg(c, '停用运营商默认 DNS 时，须至少配置一个全局上游 DNS', 'warn');
-      if (d.managed_by && !ovrC?.checked) return msg(c, `DNS 当前由 ${d.managed_by} 分流接管，请先勾选确认覆盖`, 'warn');
+      if (!/^\d+$/.test(csI.value) || !Number.isInteger(cs) || cs > 50000) return msg(c, '缓存容量须为 0 至 50000 的整数', 'warn');
+      if (d.dnssec && cs < 150) return msg(c, 'DNSSEC 至少需要 150 条缓存', 'warn');
+      if (fast.checked && cs === 0) return msg(c, '开启极速缓存需要非零容量', 'warn');
+
+      // Only send changed settings. A cache-only edit must never replace a
+      // tunnel-managed upstream, or require opting into an unrelated override.
+      const update = { action: 'update_dns' };
+      if (cs !== Number(initialSize)) update.cachesize = String(cs);
+      if (supportsStale && fast.checked !== d.optimistic_cache) update.optimistic_cache = fast.checked;
+      if (rbC.checked !== (d.rebind_protection !== false)) update.rebind_protection = rbC.checked;
+      if (nrC.checked !== asB(d.noresolv) || JSON.stringify(srvs) !== JSON.stringify(arr(d.servers))) {
+        if (srvs.some(s => !isDns(s))) return msg(c, '请检查上游 DNS 地址', 'warn');
+        if (nrC.checked && !srvs.some(s => !s.startsWith('/'))) return msg(c, '请添加全局上游 DNS', 'warn');
+        if (d.managed_by && !ovrC?.checked) return msg(c, '请先确认覆盖受管的上游 DNS', 'warn');
+        Object.assign(update, { noresolv: nrC.checked, servers: srvs });
+        if (d.managed_by) update.force_override = true;
+      }
+      if (Object.keys(update).length === 1) return msg(c, '设置未变化');
       svB.disabled = true;
-      try { await post(c, API.dns, { action: 'update_dns', cachesize: String(cs), noresolv: nrC.checked, rebind_protection: rbC.checked, servers: srvs, ...(d.managed_by ? { force_override: true } : {}) }, { ok: 'DNS 解析策略已生效', rel }); }
+      try { await post(c, API.dns, update, { ok: 'DNS 策略已保存', rel }); }
       catch (e) { msg(c, eTxt(e), 'danger'); } finally { svB.disabled = isRep(c); }
     },
   },
-  d.managed_by ? al('info', `当前 DNS 由 ${d.managed_by} 协同接管`, '如需手动覆盖全局上游服务器，请勾选下方确认覆盖开关。') : null,
+  el('div', 'dns-cache-panel',
+    sw('DNS 极速缓存', supportsStale ? '过期 60 秒内的记录先应答，再后台更新' : '当前设备暂不支持', fast),
+    fi('缓存容量 · 条', csI)),
+  d.managed_by ? al('info', '上游由 ' + d.managed_by + ' 管理', '调整缓存不会更改上游。') : null,
   el('div', 'grid-2',
-    sw('停用运营商默认 DNS', '仅向您指定的自定义上游服务器发起解析', nrC),
-    sw('防 DNS 重绑定保护', '拦截外部域名恶意解析至局域网私有 IP 地址', rbC)
+    sw('停用运营商默认 DNS', '仅使用自定义上游', nrC),
+    sw('防 DNS 重绑定保护', '拦截外部域名指向内网地址', rbC)
   ),
   sH,
   el('div', 'svc-inline-bar', newI, actBtn(c, '+ 添加服务器', () => addS(newI.value))),
-  pills(DNS_PRE.map(([l, ip]) => [`+ ${l} (${ip})`, ip]), addS, { disabled: isRep(c), 'data-mutates-hw': 'true' }),
-  gr(fi('本地 DNS 缓存容量（条）', csI, '建议 1500 ~ 10000，显著加速常用域名二次解析')),
+  pills(DNS_PRE.map(([l, ip]) => ['+ ' + l, ip]), addS, { disabled: isRep(c), 'data-mutates-hw': 'true' }),
   ovrC ? sw(`确认覆盖 ${d.managed_by} 上游策略`, '强制应用当前自定义 DNS 上游列表', ovrC) : null,
   re(svB));
 
@@ -500,7 +530,7 @@ async function renderDns(c, rel, vs) {
   paintH();
 
   const node = st(
-    card('上游 DNS 服务器与安全策略', upstream, null, form),
+    card('DNS 设置', upstream, null, form),
     card('本地域名解析 (Hosts)', hB, actBtn(c, '+ 添加域名解析', () => openH(null), { cls: PRI }), hH)
   );
   on(form, 'input', () => { dnsDirty = true; });

@@ -55,7 +55,9 @@ export function createCircuitPanel(ctx, mode) {
     const before = JSON.stringify(verdict);
     const next = total ? {total, online, down, unknown: total - online - down} : null;
     if (JSON.stringify(next) !== before) { verdict = next; publish(); }
-    el.hidden = !rows.length;
+    // A single healthy WAN is already represented by the topology. Keep
+    // failed/unknown sessions and multi-WAN detail visible.
+    el.hidden = !rows.length || (mode === 'overview' && rows.length === 1 && online === 1);
     const key = JSON.stringify(rows);
     if (key === signature) return;
     signature = key;

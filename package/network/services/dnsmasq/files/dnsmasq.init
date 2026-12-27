@@ -954,10 +954,26 @@ dnsmasq_ipset_add() {
 	xappend "--nftset=$domains/$nftsets"
 }
 
+# The dnsmasq 2.93 parser lets a user's conf-file override a command-line
+# default. Two use-stale-cache entries *in files* instead abort startup.
+dnsmasq_cache_config() {
+	local optimistic_cache
+	append_parm "$1" cachesize "--cache-size"
+	config_get optimistic_cache "$1" optimistic_cache 0
+	stale_cache_arg=""
+	case "$optimistic_cache" in
+		1|on|yes|true)
+			stale_cache_arg="--use-stale-cache=60"
+			# Make reload_service detect the command change, not signal a restarting instance.
+			echo "# procd $stale_cache_arg" >> "$CONFIGFILE_TMP"
+			;;
+	esac
+}
+
 dnsmasq_start()
 {
 	local cfg="$1"
-	local disabled user_dhcpscript logfacility
+	local disabled user_dhcpscript logfacility stale_cache_arg
 	local resolvfile resolvdir localuse=1
 
 	config_get_bool disabled "$cfg" disabled 0
@@ -1078,7 +1094,7 @@ dnsmasq_start()
 
 	append_parm "$cfg" logfacility "--log-facility"
 	config_get logfacility "$cfg" "logfacility"
-	append_parm "$cfg" cachesize "--cache-size"
+	dnsmasq_cache_config "$cfg"
 	append_parm "$cfg" dnsforwardmax "--dns-forward-max"
 	append_parm "$cfg" port "--port"
 	append_parm "$cfg" ednspacket_max "--edns-packet-max"
@@ -1341,6 +1357,7 @@ dnsmasq_start()
 
 	procd_open_instance $cfg
 	procd_set_param command $PROG -C $CONFIGFILE -k --pid-file=
+	[ -n "$stale_cache_arg" ] && procd_append_param command "$stale_cache_arg"
 	procd_set_param file $CONFIGFILE
 	[ -n "$user_dhcpscript" ] && procd_set_param env USER_DHCPSCRIPT="$user_dhcpscript"
 	procd_set_param respawn
@@ -1370,7 +1387,7 @@ dnsmasq_start()
 	if [ "$dns_redirect" = 1 ]; then
 		nft add table inet dnsmasq
 		nft add chain inet dnsmasq prerouting "{ type nat hook prerouting priority -95; policy accept; }"
-		nft add rule inet dnsmasq prerouting "meta nfproto { ipv4, ipv6 } meta l4proto { tcp, udp } th dport 53 counter redirect to :$dns_port comment \"DNSMASQ HIJACK\""
+		nft add rule inet dnsmasq prerouting "meta nfproto { ipv4, ipv6 } iifname != \"br-iptv\" meta l4proto { tcp, udp } th dport 53 counter redirect to :$dns_port comment \"DNSMASQ HIJACK\""
 	fi
 }
 

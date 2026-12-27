@@ -21,6 +21,10 @@ def replay(tree, woe):
     definitions = (desc[desc.index('enum {'):desc.index('#define MT_RXD0_LENGTH')] +
                    desc[desc.index('enum tx_header_format'):desc.index('#define MT_TXS_HDR_SIZE')] +
                    txp[txp.index('#define MT_TXP_MAX_BUF_NUM'):txp.index('struct mt76_connac_tx_free')])
+    # Exercise both native firmware steering (default) and explicit host FL.
+    toggle = next(line for line in mac.splitlines() if line.startswith('static bool zte_mlo_fl = '))
+    assert toggle == 'static bool zte_mlo_fl = false;'
+    definitions += toggle + '\n'
     functions = ''.join(body(mac, s) for s in (
         'static struct mt76_wcid *mt7996_rx_get_wcid(',
         'struct mt76_wcid *mt7996_get_tx_wcid(',

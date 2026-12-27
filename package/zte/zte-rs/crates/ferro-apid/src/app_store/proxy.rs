@@ -1290,27 +1290,9 @@ pub(super) fn load_proxy_meta(sysroot: Option<&Path>, app: &str) -> ProxyEngineM
     if let Some(b) = root.get("npu_offload").and_then(|v| v.as_bool_flex()) {
         meta.npu_offload = b;
     }
-    if let Some(b) = root.get("direct_offload").and_then(|v| v.as_bool_flex()) {
-        meta.direct_offload = b;
-    }
-    if let Some(arr) = root.get("direct_cidrs_v4").and_then(|v| v.as_arr()) {
-        meta.direct_cidrs_v4 = arr
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| npu_tun::parse_cidr4(s).is_some_and(|x| x.3 >= 1))
-            .map(str::to_string)
-            .collect();
-    }
-    if let Some(arr) = root.get("direct_cidrs_v6").and_then(|v| v.as_arr()) {
-        meta.direct_cidrs_v6 = arr
-            .iter()
-            .filter_map(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| npu_tun::parse_cidr6(s).is_some_and(|x| x.4 >= 1))
-            .map(str::to_string)
-            .collect();
-    }
+    // Corrupt opt-in data must never silently enable a subset of the policy.
+    // The parser commits its fields together, leaving safe defaults on error.
+    let _ = meta.apply_direct_fields(&root);
     if let Some(s) = root.get("fakeip4").and_then(|v| v.as_str()) {
         let t = s.trim();
         if npu_tun::parse_cidr4(t).is_some_and(|x| x.3 >= 1) {
@@ -1335,21 +1317,7 @@ fn render_proxy_meta_json(meta: &ProxyEngineMeta) -> String {
     w.kv_u64("tproxy_port", meta.tproxy_port as u64);
     w.kv_bool("npu_offload", meta.npu_offload);
     if meta.direct_offload || !meta.direct_cidrs_v4.is_empty() || !meta.direct_cidrs_v6.is_empty() {
-        w.kv_bool("direct_offload", meta.direct_offload);
-        if !meta.direct_cidrs_v4.is_empty() {
-            w.key_arr("direct_cidrs_v4");
-            for c in &meta.direct_cidrs_v4 {
-                w.val_str(c);
-            }
-            w.end_arr();
-        }
-        if !meta.direct_cidrs_v6.is_empty() {
-            w.key_arr("direct_cidrs_v6");
-            for c in &meta.direct_cidrs_v6 {
-                w.val_str(c);
-            }
-            w.end_arr();
-        }
+        meta.write_direct_fields(&mut w);
     }
     if let Some(ref f4) = meta.fakeip4 {
         w.kv_str("fakeip4", f4);
@@ -1690,40 +1658,81 @@ fn render_tproxy_nft_ex(
     render_tproxy_nft_with_direct(tproxy_port, fwmark, None, fakeip6, enable_v6, None)
 }
 
+impl ProxyEngineMeta {
+    /// Apply partial edits only after validating both families and the opt-in.
+    fn apply_direct_fields(&mut self, root: &JVal) -> Result<(), String> {
+        let mut offload = None;
+        let mut v4 = None;
+        let mut v6 = None;
+        for (key, value) in root.as_obj().ok_or("expected proxy settings")? {
+            match (key.as_str(), value) {
+                ("direct_offload", JVal::Bool(v)) if offload.is_none() => offload = Some(*v),
+                ("direct_cidrs_v4", _) if v4.is_none() => {
+                    v4 = Some(parse_direct_cidr_array(root, key, false)?);
+                }
+                ("direct_cidrs_v6", _) if v6.is_none() => {
+                    v6 = Some(parse_direct_cidr_array(root, key, true)?);
+                }
+                (name, _) if name.starts_with("direct_") => {
+                    return Err("直连配置字段重复、名称或类型错误".into());
+                }
+                _ => {}
+            }
+        }
+        if let Some(v) = offload {
+            self.direct_offload = v;
+        }
+        if let Some(v) = v4 {
+            self.direct_cidrs_v4 = v;
+        }
+        if let Some(v) = v6 {
+            self.direct_cidrs_v6 = v;
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_direct_fields(&self, w: &mut JsonWriter) {
+        w.kv_bool("direct_offload", self.direct_offload);
+        for (key, cidrs) in [
+            ("direct_cidrs_v4", &self.direct_cidrs_v4),
+            ("direct_cidrs_v6", &self.direct_cidrs_v6),
+        ] {
+            w.key_arr(key);
+            for cidr in cidrs {
+                w.val_str(cidr);
+            }
+            w.end_arr();
+        }
+    }
+}
+
 fn parse_direct_cidr_array(
     root: &JVal,
     key: &str,
     ipv6: bool,
 ) -> Result<Vec<String>, String> {
+    let family = if ipv6 { "IPv6" } else { "IPv4" };
     let Some(arr) = root.get(key).and_then(|v| v.as_arr()) else {
-        return Err(format!("{key} must be an array of CIDR strings"));
+        return Err(format!("{family} 直连网段须为列表"));
     };
     if arr.len() > TPROXY_DIRECT_MAX_CUSTOM_CIDRS {
-        return Err(format!(
-            "{key} has too many entries (max {TPROXY_DIRECT_MAX_CUSTOM_CIDRS})"
-        ));
+        return Err(format!("{family} 直连网段最多 {TPROXY_DIRECT_MAX_CUSTOM_CIDRS} 条"));
     }
     let mut out = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
-        let Some(raw) = item.as_str() else {
-            return Err(format!("{key}[{idx}] must be a CIDR string"));
-        };
-        let text = raw.trim();
-        if text.is_empty() {
-            continue;
+        let invalid = || format!("{family} 第 {} 条网段无效，请使用非零前缀的 CIDR", idx + 1);
+        let raw = item.as_str().ok_or_else(invalid)?;
+        let (_, prefix) = raw.split_once('/').ok_or_else(invalid)?;
+        if raw.trim() != raw
+            || !(1..=3).contains(&prefix.len())
+            || prefix.starts_with('0')
+            || !prefix.bytes().all(|b| b.is_ascii_digit())
+            || (ipv6 && npu_tun::parse_cidr6(raw).is_none())
+            || (!ipv6 && npu_tun::parse_cidr4(raw).is_none())
+        {
+            return Err(invalid());
         }
-        let valid = if ipv6 {
-            npu_tun::parse_cidr6(text).is_some_and(|x| x.4 >= 1)
-        } else {
-            npu_tun::parse_cidr4(text).is_some_and(|x| x.3 >= 1)
-        };
-        if !valid {
-            return Err(format!(
-                "{key}[{idx}] must be an {} CIDR with prefix length >= 1",
-                if ipv6 { "IPv6" } else { "IPv4" }
-            ));
-        }
-        out.push(text.to_string());
+        out.push(raw.to_string());
     }
     Ok(out)
 }
@@ -2457,6 +2466,82 @@ fn collect_boot_restore_cores(sysroot: Option<&Path>) -> Vec<(&'static str, Prox
         if first_existing_path(sysroot, bins).is_some() {
             out.push((core, meta));
         }
+    }
+    out
+}
+
+/// Emit unified `network_alerts` entries when any user-enabled transparent proxy engine
+/// (`sing-box`, `xray-core`, `mihomo`) is missing its binary or its process is not running.
+pub(crate) fn collect_proxy_network_alerts(
+    sysroot: Option<&Path>,
+) -> Vec<ferro_common::json::JsonValue> {
+    use ferro_common::json::JsonValue;
+
+    let mut out = Vec::new();
+    let proc_root = resolve_path(sysroot, "/proc");
+    for &core in &PROXY_ENGINES {
+        let meta = load_proxy_meta(sysroot, core);
+        if !meta.enabled {
+            continue;
+        }
+        let (_, bins, procs, _, _) = proxy_engine_defaults(core);
+        let installed = first_existing_path(sysroot, bins).is_some();
+        let running = scan_proc_for_names(&proc_root, procs).is_some();
+        if installed && running {
+            continue;
+        }
+        let meta_path = resolve_path(sysroot, &format!("/etc/ferro/proxy-{core}.json"));
+        let since_ts = fs::metadata(&meta_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(meta.sub_updated_at);
+        let (title, message) = if !installed {
+            (
+                format!("透明代理内核 {core} 缺失"),
+                format!(
+                    "已启用 {core}（{} 模式），但未检测到内核文件，请前往代理页面恢复或关闭。",
+                    meta.mode
+                ),
+            )
+        } else {
+            (
+                format!("透明代理 {core} 已异常停止"),
+                format!(
+                    "已启用 {core}（{} 模式），但服务进程当前未运行，代理流量已中断，请重试或检查配置。",
+                    meta.mode
+                ),
+            )
+        };
+        out.push(JsonValue::Object(vec![
+            (
+                "id".to_string(),
+                JsonValue::Str(format!("proxy-down-{core}-{since_ts}")),
+            ),
+            ("source".to_string(), JsonValue::Str("proxy".to_string())),
+            ("app".to_string(), JsonValue::Str(core.to_string())),
+            ("severity".to_string(), JsonValue::Str("error".to_string())),
+            ("state".to_string(), JsonValue::Str("down".to_string())),
+            ("title".to_string(), JsonValue::Str(title)),
+            ("message".to_string(), JsonValue::Str(message)),
+            (
+                "action_label".to_string(),
+                JsonValue::Str("检查代理设置".to_string()),
+            ),
+            (
+                "action_route".to_string(),
+                JsonValue::Str("#security/proxy".to_string()),
+            ),
+            ("can_retry".to_string(), JsonValue::Bool(true)),
+            ("since_ts".to_string(), JsonValue::Uint(since_ts)),
+            (
+                "tunnel_encap".to_string(),
+                JsonValue::Str("unknown".to_string()),
+            ),
+            ("in_packets".to_string(), JsonValue::Uint(0)),
+            ("out_packets".to_string(), JsonValue::Uint(0)),
+        ]));
     }
     out
 }
@@ -3450,44 +3535,8 @@ pub(super) fn handle_proxy_engine_post(
                     }
                 }
             }
-            if root.has_key("direct_offload") {
-                match root.get("direct_offload").and_then(|v| v.as_bool_flex()) {
-                    Some(b) => meta.direct_offload = b,
-                    None => {
-                        return Err(HttpResponse::error_json(
-                            400,
-                            "VALIDATION_ERROR",
-                            "invalid direct_offload value",
-                            req_id,
-                        ));
-                    }
-                }
-            }
-            if root.has_key("direct_cidrs_v4") {
-                match parse_direct_cidr_array(root, "direct_cidrs_v4", false) {
-                    Ok(v) => meta.direct_cidrs_v4 = v,
-                    Err(e) => {
-                        return Err(HttpResponse::error_json(
-                            400,
-                            "VALIDATION_ERROR",
-                            &e,
-                            req_id,
-                        ));
-                    }
-                }
-            }
-            if root.has_key("direct_cidrs_v6") {
-                match parse_direct_cidr_array(root, "direct_cidrs_v6", true) {
-                    Ok(v) => meta.direct_cidrs_v6 = v,
-                    Err(e) => {
-                        return Err(HttpResponse::error_json(
-                            400,
-                            "VALIDATION_ERROR",
-                            &e,
-                            req_id,
-                        ));
-                    }
-                }
+            if let Err(e) = meta.apply_direct_fields(root) {
+                return Err(HttpResponse::error_json(400, "VALIDATION_ERROR", &e, req_id));
             }
             if let Some(v) = root.get("fakeip4") {
                 let Some(s) = v.as_str() else {

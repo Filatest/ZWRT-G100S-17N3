@@ -35,7 +35,13 @@ export VERBOSE=1
 export SAVE_CONFIG=1
 export IGNORE_MINOR_COMPAT=0
 export FORCE=0
-export CONFFILES=/tmp/sysupgrade.conffiles
+export CONFFILES=""
+
+init_conffiles() {
+	CONFFILES="$(mktemp /tmp/sysupgrade.conffiles.XXXXXX)" || exit 1
+	trap 'rm -f "$CONFFILES"' EXIT
+	trap 'exit 1' HUP INT TERM
+}
 
 # parse options
 while [ -n "$1" ]; do
@@ -162,7 +168,8 @@ resolve_ferro_upgrade() {
 	return 1
 }
 
-create_backup_archive() {
+# Keep cleanup traps local to the backup, not the subsequent upgrade.
+create_backup_archive() (
 	local conf_tar="$1"
 	local include_upgrade_bins="${2:-0}"
 	local tool profile staged_bytes=0 err
@@ -185,11 +192,9 @@ create_backup_archive() {
 	[ "$SKIP_UNCHANGED" -eq 1 ] && set -- "$@" --skip-unchanged
 
 	if [ "$INTERACTIVE" -eq 1 ] && ask_bool 0 "Edit config file list"; then
-		"$tool" list "$@" > "$CONFFILES" || {
-			rm -f "$CONFFILES"
-			return 1
-		}
-		vi "$CONFFILES"
+		init_conffiles
+		"$tool" list "$@" > "$CONFFILES" || return 1
+		vi "$CONFFILES" || return 1
 		set -- "$@" --conffiles "$CONFFILES"
 	fi
 
@@ -210,23 +215,19 @@ create_backup_archive() {
 		[ -n "$conf_tar" ] && [ "$conf_tar" != "-" ] && rm -f "$conf_tar"
 	fi
 
-	rm -f "$CONFFILES"
 	return "$err"
-}
+)
 
 if [ $CONF_BACKUP_LIST -eq 1 ]; then
 	tool="$(resolve_ferro_upgrade)" || exit 1
 	set -- --profile web-config
 	[ "$SAVE_OVERLAY" -eq 1 ] && set -- "$@" --overlay "$SAVE_OVERLAY_PATH"
 	[ "$SKIP_UNCHANGED" -eq 1 ] && set -- "$@" --skip-unchanged
-	"$tool" list "$@" > "$CONFFILES" || {
-		rm -f "$CONFFILES"
-		exit 1
-	}
+	init_conffiles
+	"$tool" list "$@" > "$CONFFILES" || exit 1
 	grep -Fxq "$INSTALLED_PACKAGES" "$CONFFILES" 2>/dev/null || echo "$INSTALLED_PACKAGES" >> "$CONFFILES"
 	cat "$CONFFILES"
-	rm -f "$CONFFILES"
-	exit 0
+	exit $?
 fi
 
 if [ -n "$CONF_BACKUP" ]; then

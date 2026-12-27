@@ -313,12 +313,13 @@ pub fn cmd_up_locked_with(
         return Err(e);
     }
 
-    // 12. Mark enabled flag & persist UCI enabled='1' last.
+    // 12. Mark enabled flag, clear any stale failover alert, & persist UCI enabled='1' last.
     if let Err(e) = atomic_io::write_atomic_str(&resolve_root(root, ENABLED_FLAG), "", 0o644) {
         rollback(true);
         let _ = restore_dhcp_dns_state(root, &cfg, runner);
         return Err(format!("failed writing {ENABLED_FLAG}: {e}"));
     }
+    status::clear_tunnel_alert(root);
     let _ = config::set_uci_enabled_locked(root, true);
 
     // 13. Start procd-managed watch daemon if installed.
@@ -341,8 +342,9 @@ pub fn cmd_down_locked_with(root: &Path, runner: &dyn CmdRunner) -> Result<Strin
     let cfg = load_config(root).unwrap_or_default();
     let (discovered_conns, _, _) = discover_profile_endpoints(root, &cfg);
 
-    // 1. Clear enabled marker & UCI enabled='0' first so watch/hotplug stops reconciling.
+    // 1. Clear enabled marker, failover alert, & UCI enabled='0' first so watch/hotplug stops reconciling.
     let _ = fs::remove_file(resolve_root(root, ENABLED_FLAG));
+    status::clear_tunnel_alert(root);
     let _ = config::set_uci_enabled_locked(root, false);
 
     // 2. Stop watch daemon cleanly.

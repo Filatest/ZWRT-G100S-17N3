@@ -29,7 +29,9 @@ typedef int netdev_tx_t;
 #define WRITE_ONCE(x,y) ((x)=(y))
 #define likely(x) (x)
 #define unlikely(x) (x)
-#define time_after(a,b) ((a)>(b))
+#define HZ 100UL
+#define time_after(a,b) ((long)((b)-(a)) < 0)
+#define time_before(a,b) time_after(b,a)
 #define __ffs(mask) __builtin_ctz(mask)
 #define NETDEV_TX_OK 0
 struct hlist_node { struct hlist_node *next; };

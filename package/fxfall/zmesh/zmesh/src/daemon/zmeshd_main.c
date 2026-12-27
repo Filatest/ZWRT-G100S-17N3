@@ -262,6 +262,14 @@ struct zmeshd_state {
 	char                       cluster_state_path[160];
 	int8_t                     node_ft_pushed[ZMESH_MAX_NODES];
 	uint16_t                   node_ft_mdid[ZMESH_MAX_NODES];
+	/*
+	 * 802.11r on stock ZTE slaves: zte_ft = on now, zte_ft_used = they got
+	 * it at some time (kept over restarts, also fixes the mobility domain).
+	 */
+	bool                       zte_ft;
+	bool                       zte_ft_used;
+	bool                       last_persisted_zte_ft;
+	uint64_t                   zte_ft_next_ms;
 	struct zmesh_node_renew    node_renew[ZMESH_MAX_NODES]; /* parallel to nodes[] */
 	bool                       node_wsc_m2_sent[ZMESH_MAX_NODES]; /* parallel to nodes[] */
 	uint32_t                   profile_crc; /* names and keys node_renew[] is about */
@@ -312,6 +320,9 @@ struct zmeshd_state {
 		 * agent gets the single-TLV M2 and ACD queries are ignored.
 		 */
 		bool                   zte_acd;
+		bool                   easymesh_std;
+		bool                   zte_peer_seen;
+		char                   local_model[64];
 	} fh_cfg;
 	uint8_t                    m2_tlv_buf[2560];
 	struct zmesh_intent_ir     m2_intents[ZMESH_HOST_BSS_MAX];
@@ -602,6 +613,11 @@ static void load_fronthaul_config(struct zmeshd_state *st, const char *buf)
 		st->fh_cfg.hidden = bv;
 	st->fh.wifi5_compat = (json_get_bool(buf, "wifi5_compat", &bv) && bv);
 	st->fh_cfg.zte_acd = (json_get_bool(buf, "zte_acd", &bv) && bv);
+	st->fh_cfg.easymesh_std = (json_get_str(buf, "arch_mode", s, sizeof(s)) &&
+				   strcmp(s, "easymesh_std") == 0);
+	if (!json_get_str(buf, "local_model", st->fh_cfg.local_model,
+			  sizeof(st->fh_cfg.local_model)))
+		st->fh_cfg.local_model[0] = '\0';
 	st->fh.beacon_int_ms = 100U;
 	if (json_get_int(buf, "beacon_interval", &iv) && iv >= 20 && iv <= 1000)
 		st->fh.beacon_int_ms = (uint16_t)iv;
@@ -1113,6 +1129,42 @@ static __attribute__((unused)) bool load_json_trusted_ports_only(struct zmeshd_s
 	return true;
 }
 
+/* client_pins: [{"mac": .., "node": .., "band": ..}, ...] */
+static void load_client_pins(struct zmeshd_roam_engine *eng, const char *json)
+{
+	const char *p = json_find_key_val(json, "client_pins"), *e;
+
+	if (!p || *p != '[')
+		return;
+	eng->pin_count = 0U;
+	for (++p; eng->pin_count < ZMESH_ROAM_MAX_PINS; p = e + 1) {
+		struct zmesh_roam_pin *pin = &eng->pins[eng->pin_count];
+		char obj[128], s[24];
+
+		while (*p == ',' || isspace((unsigned char)*p))
+			p++;
+		e = *p == '{' ? strchr(p, '}') : NULL;
+		if (!e)
+			break;
+		(void)snprintf(obj, sizeof(obj), "%.*s",
+			       (int)(e - p < 127 ? e - p : 127), p);
+		memset(pin, 0, sizeof(*pin));
+		pin->band = 0xFFU;
+		if (!json_get_str(obj, "mac", s, sizeof(s)) || !zmesh_parse_mac(s, pin->mac))
+			continue;
+		if (json_get_str(obj, "node", s, sizeof(s)) && s[0] &&
+		    !zmesh_parse_mac(s, pin->node_al))
+			continue;
+		if (json_get_str(obj, "band", s, sizeof(s)) && s[0]) {
+			if (strcmp(s, "2g") && strcmp(s, "5g"))
+				continue;
+			pin->band = s[0] == '2' ? 0U : 1U;
+		}
+		if (pin->band != 0xFFU || !zmesh_mac_is_zero(pin->node_al))
+			eng->pin_count++;
+	}
+}
+
 ZMESH_NOINLINE
 static bool load_json_config_ex(struct zmeshd_state *st, const char *conf_path,
 				bool *cfg_changed_out)
@@ -1247,6 +1299,7 @@ static bool load_json_config_ex(struct zmeshd_state *st, const char *conf_path,
 
 	load_fronthaul_config(st, buf);
 	load_node_radio_cfg(st, buf);
+	load_client_pins(&st->roam, buf);
 	/* The thresholds in the metric policy may be other ones now */
 	{
 		size_t ni;
@@ -1449,6 +1502,35 @@ static int find_node_idx_by_any_mac(const struct zmeshd_state *st, const uint8_t
 		}
 	}
 	return -1;
+}
+
+/*
+ * Stock ZTE slaves (MediaTek driver) announce the mobility domain "RT" and
+ * cannot be told another one. A client only does a fast transition inside one
+ * domain, so with such slaves in the mesh every AP uses theirs.
+ */
+#define ZMESH_FT_MDID_ZTE       0x5254U
+/* A slave that restarts comes back with 802.11r off and does not say so */
+#define ZMESH_FT_ZTE_RESEND_MS  30000ULL
+
+static uint16_t zmeshd_ft_mdid(const struct zmeshd_state *st)
+{
+	if (st->zte_ft_used && st->roam_cfg.roam_11r_mode == ZMESH_11R_ON)
+		return ZMESH_FT_MDID_ZTE;
+	return st->roam_cfg.mobility_domain ? st->roam_cfg.mobility_domain : 0x5A4DU;
+}
+
+static bool node_is_zte_oem(const struct zmesh_node_ir *nd)
+{
+	return strcmp(nd->proto_id, "zte_oem") == 0;
+}
+
+/* Whether the APs of the node take a fast transition */
+static bool node_has_11r(const struct zmeshd_state *st, const struct zmesh_node_ir *nd)
+{
+	return (nd->caps_mask & ZMESH_CAP_11R_FT) != 0U ||
+	       strcmp(nd->proto_id, "owrt_ubus") == 0 ||
+	       (st->zte_ft && node_is_zte_oem(nd));
 }
 
 /*
@@ -3579,6 +3661,29 @@ static void on_local_hapd_btm_resp(const uint8_t sta_mac[6],
 				  target_bssid, zmesh_mono_ms());
 }
 
+static void on_local_hapd_beacon_resp(const uint8_t sta_mac[6], uint8_t token,
+				      uint8_t mode, const uint8_t bssid[6],
+				      uint8_t rcpi, void *ctx)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)ctx;
+
+	zmeshd_roam_on_beacon_report(&st->roam, sta_mac, token, mode, bssid, rcpi,
+				     zmesh_mono_ms());
+}
+
+static uint8_t roam_request_beacon(void *ctx, const uint8_t sta_mac[6],
+				   const uint8_t bssid[6], uint8_t op_class,
+				   uint8_t channel, const char *ssid)
+{
+	struct zmeshd_state *st = (struct zmeshd_state *)ctx;
+	uint8_t token = 0U;
+
+	if (zmeshd_local_hapd_req_beacon(&st->local_hapd, sta_mac, bssid,
+					 op_class, channel, ssid, &token) != ZMESH_OK)
+		return 0U;
+	return token;
+}
+
 /* ---- M2: Global 802.11k Neighbor Report Synthesis & 3s Debounced Push ---- */
 
 static uint32_t nr_crc32_step(uint32_t crc, const void *data, size_t len)
@@ -3705,8 +3810,7 @@ static size_t zmeshd_synthesize_nr_for_radio(const struct zmeshd_state *st,
 			bool nd_11r;
 			if (!nd->online)
 				continue;
-			nd_11r = ((nd->caps_mask & ZMESH_CAP_11R_FT) != 0U) ||
-				 (strcmp(nd->proto_id, "owrt_ubus") == 0);
+			nd_11r = node_has_11r(st, nd);
 			for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
 				nr_try_append_radio(st, &nd->radios[r], nd_11r,
 						    self_bssid, self_ssid, want_high,
@@ -3752,8 +3856,7 @@ static size_t zmeshd_synthesize_nr_for_node(const struct zmeshd_state *st,
 				bool nd_11r;
 				if (!nd->online)
 					continue;
-				nd_11r = ((nd->caps_mask & ZMESH_CAP_11R_FT) != 0U) ||
-					 (strcmp(nd->proto_id, "owrt_ubus") == 0);
+				nd_11r = node_has_11r(st, nd);
 				for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS; ++r) {
 					/* Same-node cross-band same-SSID candidates included; module excludes self VAP BSSID */
 					nr_try_append_radio(st, &nd->radios[r], nd_11r,
@@ -3981,12 +4084,14 @@ static void zmeshd_load_cluster_ft_state(struct zmeshd_state *st)
 	buf[n] = '\0';
 	if (json_get_bool(buf, "had_hetero_nodes", &had_h))
 		st->boot_had_hetero = had_h;
+	if (json_get_bool(buf, "zte_ft", &had_h))
+		st->zte_ft_used = had_h;
 }
 
 ZMESH_NOINLINE
 static void zmeshd_write_ft_json_files(struct zmeshd_state *st)
 {
-	uint16_t mdid = st->roam_cfg.mobility_domain ? st->roam_cfg.mobility_domain : 0x5A4DU;
+	uint16_t mdid = zmeshd_ft_mdid(st);
 	char ereason[96], tmp[192];
 	FILE *fp;
 
@@ -3994,6 +4099,7 @@ static void zmeshd_write_ft_json_files(struct zmeshd_state *st)
 	    st->last_persisted_11r == st->effective_11r &&
 	    st->last_persisted_hetero == st->has_hetero_11r &&
 	    st->last_persisted_mdid == mdid &&
+	    st->last_persisted_zte_ft == st->zte_ft_used &&
 	    strcmp(st->last_persisted_reason, st->ft_block_reason) == 0)
 		return;
 
@@ -4008,12 +4114,14 @@ static void zmeshd_write_ft_json_files(struct zmeshd_state *st)
 				"  \"effective_11r\": %s,\n"
 				"  \"roam_11r_mode\": \"%s\",\n"
 				"  \"mdid\": \"%04x\",\n"
+				"  \"zte_ft\": %s,\n"
 				"  \"has_hetero_nodes\": %s,\n"
 				"  \"ft_block_reason\": \"%s\"\n"
 				"}\n",
 				st->effective_11r ? "true" : "false",
 				roam_11r_mode_str(st->roam_cfg.roam_11r_mode),
 				(unsigned)mdid,
+				st->zte_ft_used ? "true" : "false",
 				st->has_hetero_11r ? "true" : "false",
 				ereason);
 			(void)fclose(fp);
@@ -4031,10 +4139,14 @@ static void zmeshd_write_ft_json_files(struct zmeshd_state *st)
 				"{\n"
 				"  \"had_hetero_nodes\": %s,\n"
 				"  \"last_effective_11r\": %s,\n"
+				"  \"mdid\": \"%04x\",\n"
+				"  \"zte_ft\": %s,\n"
 				"  \"ft_block_reason\": \"%s\"\n"
 				"}\n",
 				persist_hetero ? "true" : "false",
 				st->effective_11r ? "true" : "false",
+				(unsigned)mdid,
+				st->zte_ft_used ? "true" : "false",
 				ereason);
 			(void)fclose(fp);
 			(void)rename(tmp, st->cluster_state_path);
@@ -4044,6 +4156,7 @@ static void zmeshd_write_ft_json_files(struct zmeshd_state *st)
 	st->last_persisted_11r = st->effective_11r;
 	st->last_persisted_hetero = st->has_hetero_11r;
 	st->last_persisted_mdid = mdid;
+	st->last_persisted_zte_ft = st->zte_ft_used;
 	(void)snprintf(st->last_persisted_reason, sizeof(st->last_persisted_reason),
 		       "%s", st->ft_block_reason);
 }
@@ -4110,12 +4223,39 @@ static void spawn_local_wifi_sync_nonblocking(const struct zmeshd_state *st)
 	}
 }
 
+static bool node_may_get_profile(struct zmeshd_state *st, const struct zmesh_node_ir *nd);
+
+/*
+ * Whether every network a stock ZTE slave gets is WPA2-PSK or open. With PSK
+ * both sides work out the FT keys from the passphrase. With SAE the target AP
+ * has to ask the first one for them, and a stock slave neither answers nor
+ * asks: the client is refused in both directions.
+ */
+static bool zte_ft_enc_ok(const struct zmeshd_state *st)
+{
+	unsigned int b, i;
+
+	for (b = 0U; b < ZMESH_HOST_BANDS; ++b) {
+		const struct zmesh_host_band *hb = &st->fh.band[b];
+
+		if (hb->bss[0].akm_mask != ZMESH_AKM_PSK2)
+			return false;
+		for (i = 1U; i < hb->bss_count && i < ZMESH_HOST_BSS_MAX; ++i) {
+			if ((hb->bss[i].akm_mask & ZMESH_AKM_SAE) != 0U)
+				return false;
+		}
+	}
+	return true;
+}
+
 ZMESH_NOINLINE
 static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 					 uint64_t now_ms,
 					 bool allow_local_sync)
 {
 	bool enc_allows_ft, has_hetero = false, want_11r = false, flipped = false;
+	bool has_zte = false, zte_ft, zte_again;
+	bool zte_allowed[ZMESH_MAX_NODES] = { false };
 	char blocker[48] = "none";
 	uint16_t mdid;
 	size_t i;
@@ -4124,7 +4264,6 @@ static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 	if (!st || st->role == ZMESH_ROLE_AGENT)
 		return;
 
-	mdid = st->roam_cfg.mobility_domain ? st->roam_cfg.mobility_domain : 0x5A4DU;
 	enc_allows_ft = ((st->intent.akm_mask & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) == 0U);
 
 	for (i = 0U; i < st->node_count && i < ZMESH_MAX_NODES; ++i) {
@@ -4132,6 +4271,14 @@ static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 		char rbuf[48] = "";
 		if (host_is_node_unbound(st, nd->al_mac))
 			continue;
+		/* Discovery alone does not authorize changing the cluster MDID
+		 * or sending FT policy to this peer. Use the profile admission gate. */
+		if (node_is_zte_oem(nd) && nd->role != ZMESH_ROLE_CONTROLLER &&
+		    (st->roam_cfg.roam_11r_mode == ZMESH_11R_ON || st->zte_ft_used) &&
+		    node_may_get_profile(st, nd)) {
+			zte_allowed[i] = true;
+			has_zte = true;
+		}
 		/*
 		 * M5-T1 / M5-R3: Keep bound hetero child nodes counted even during brief
 		 * transient offline flaps so effective_11r never oscillates 0->1->0!
@@ -4179,6 +4326,22 @@ static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 		}
 	}
 
+	/* Stock ZTE slaves only when the user asked for 802.11r, not with auto */
+	build_host_api(st, &hapi);	/* also brings st->fh up to date */
+	zte_ft = want_11r && st->roam_cfg.roam_11r_mode == ZMESH_11R_ON &&
+		 has_zte && zte_ft_enc_ok(st);
+	if (zte_ft)
+		st->zte_ft_used = true;
+	if (want_11r && st->roam_cfg.roam_11r_mode == ZMESH_11R_ON && has_zte)
+		(void)snprintf(st->ft_block_reason, sizeof(st->ft_block_reason),
+			       zte_ft ? "forced_on_zte" : "forced_on_zte_no_sae");
+	if (st->zte_ft != zte_ft) {
+		st->zte_ft = zte_ft;
+		st->nr_sync_pending = true;
+		st->nr_dirty_since_ms = now_ms;
+	}
+	mdid = zmeshd_ft_mdid(st);
+
 	flipped = (!st->ft_state_inited || st->effective_11r != want_11r ||
 		   st->intent.mdid != mdid);
 	if (st->ft_state_inited && st->effective_11r != want_11r)
@@ -4199,18 +4362,27 @@ static void zmeshd_reconcile_ft_state_ex(struct zmeshd_state *st,
 			spawn_local_wifi_sync_nonblocking(st);
 	}
 
-	build_host_api(st, &hapi);
+	zte_again = st->zte_ft && now_ms >= st->zte_ft_next_ms;
+	if (zte_again)
+		st->zte_ft_next_ms = now_ms + ZMESH_FT_ZTE_RESEND_MS;
 	for (i = 0U; i < st->node_count && i < ZMESH_MAX_NODES; ++i) {
 		struct zmesh_node_ir *nd = &st->nodes[i];
 		struct zmesh_action_ir act;
 		int8_t want_i8 = want_11r ? 1 : 0;
 		if (!nd->online)
 			continue;
-		if (strcmp(nd->proto_id, "zmesh_ext") != 0 &&
+		if (node_is_zte_oem(nd)) {
+			/* One that never got it is off already: leave it alone */
+			if (!st->zte_ft_used || !zte_allowed[i])
+				continue;
+			want_i8 = st->zte_ft ? 1 : 0;
+			if (zte_again)
+				st->node_ft_pushed[i] = -1;
+		} else if (strcmp(nd->proto_id, "zmesh_ext") != 0 &&
 		    strcmp(nd->proto_id, "owrt_ubus") != 0)
 			continue;
 		/* For closed-source mtwifi under SAE, force child FT=0 even if forced_on */
-		if ((nd->caps_mask & ZMESH_CAP_11R_FT) == 0U)
+		if ((nd->caps_mask & ZMESH_CAP_11R_FT) == 0U && !node_is_zte_oem(nd))
 			want_i8 = 0;
 		if (st->node_ft_pushed[i] == want_i8 && st->node_ft_mdid[i] == mdid)
 			continue;
@@ -4305,8 +4477,7 @@ static size_t zmeshd_collect_roam_cand_pool(struct zmeshd_state *st)
 		bool nd_11r;
 		if (!nd->online)
 			continue;
-		nd_11r = ((nd->caps_mask & ZMESH_CAP_11R_FT) != 0U) ||
-			 (strcmp(nd->proto_id, "owrt_ubus") == 0);
+		nd_11r = node_has_11r(st, nd);
 		for (r = 0U; r < nd->radio_count && r < ZMESH_MAX_RADIOS &&
 		     cnt < ZMESH_ROAM_MAX_CAND_POOL; ++r) {
 			const struct zmesh_radio_ir *rad = &nd->radios[r];
@@ -4543,6 +4714,8 @@ static void zmeshd_run_roam_arbitrator_tick(struct zmeshd_state *st, uint64_t no
 
 	if (!st || !zmesh_role_is_controller(st->role) || !st->roam_cfg.roam_11v)
 		return;
+	st->roam.meas_req = st->roam_cfg.roam_11k ? roam_request_beacon : NULL;
+	st->roam.meas_ctx = st;
 	ccnt = zmeshd_collect_roam_cand_pool(st);
 	pcnt = zmeshd_roam_arbitrate(&st->roam, st->roam.cand_pool, ccnt,
 				     st->roam_cfg.roam_auto_steer,
@@ -5219,6 +5392,27 @@ static void fill_ctrl_ext_caps(const struct zmeshd_state *st,
 	(void)snprintf(caps->backend_id, sizeof(caps->backend_id), "zmeshd");
 }
 
+static bool cmdu_has_zte_vendor_tlv(const struct zmesh_tlv_index *tlvs)
+{
+	static const uint8_t zte_oui[3] = { 0x00U, 0x19U, 0xC6U };
+	const struct zmesh_tlv_span *vt = tlvs ? zmesh_tlv_find_vendor(tlvs, zte_oui) : NULL;
+
+	return vt && !(vt->len >= 7U && memcmp(vt->val + 3, "ZML2", 4U) == 0);
+}
+
+static bool has_known_zte_peer(const struct zmeshd_state *st)
+{
+	size_t i;
+
+	if (st->fh_cfg.zte_peer_seen)
+		return true;
+	for (i = 0U; i < st->node_count; ++i) {
+		if (st->nodes[i].online && strcmp(st->nodes[i].vendor, "ZTE") == 0)
+			return true;
+	}
+	return false;
+}
+
 static void send_periodic_discovery(struct zmeshd_state *st)
 {
 	uint8_t buf[512];
@@ -5230,6 +5424,12 @@ static void send_periodic_discovery(struct zmeshd_state *st)
 	if (zmesh_1905_build_discovery(buf, sizeof(buf), &len, ++st->mid_seq,
 				       st->net.local_mac, st->net.local_mac,
 				       has_ext ? &ext : NULL) == ZMESH_OK) {
+		if (!st->fh_cfg.easymesh_std &&
+		    (st->fh_cfg.zte_acd || has_known_zte_peer(st))) {
+			(void)zmesh_1905_append_zte_dev_iden_ext(
+				buf, sizeof(buf), &len, st->net.local_mac,
+				st->fh_cfg.local_model, NULL);
+		}
 		(void)zmeshd_net_send_l2(&st->net, ZMESH_1905_MCAST_MAC,
 					 ZMESH_ETH_P_1905, buf, len);
 	}
@@ -5931,7 +6131,7 @@ static void fill_wsc_radio_cfg(struct zmeshd_state *st, const uint8_t al_mac[6])
 		rc->policy |= ZMESH_WSC_POLICY_11V;
 	if (st->effective_11r)
 		rc->policy |= ZMESH_WSC_POLICY_11R;
-	rc->mdid = st->roam_cfg.mobility_domain ? st->roam_cfg.mobility_domain : 0x5A4DU;
+	rc->mdid = zmeshd_ft_mdid(st);
 	rcfg_effective(st, al_mac, &n);
 	rc->count = n.count;
 	memcpy(rc->r, n.r, sizeof(rc->r));
@@ -6601,9 +6801,19 @@ static zmesh_err_t process_rx_cmdu(struct zmeshd_state *st,
 			const struct zmesh_tlv_span *fb =
 				zmesh_tlv_find(&st->rx_tlvs, ZMESH_TLV_AUTOCFG_FREQ_BAND);
 			uint8_t band = (fb && fb->len >= 1U) ? fb->val[0] : ZMESH_1905_BAND_5G;
+			int nidx = find_node_idx(st, src_mac);
+			bool zte_search = cmdu_has_zte_vendor_tlv(&st->rx_tlvs) ||
+					  (nidx >= 0 && strcmp(st->nodes[nidx].vendor, "ZTE") == 0);
+			if (zte_search)
+				st->fh_cfg.zte_peer_seen = true;
 			if (zmesh_1905_build_autocfg_resp(txbuf, sizeof(st->tx_frag_buf), &txlen,
 							  hdr.mid, band,
 							  has_ext ? &ext : NULL) == ZMESH_OK) {
+				if (!st->fh_cfg.easymesh_std && zte_search) {
+					(void)zmesh_1905_append_zte_dev_iden_ext(
+						txbuf, sizeof(st->tx_frag_buf), &txlen,
+						st->net.local_mac, st->fh_cfg.local_model, NULL);
+				}
 				(void)zmeshd_net_send_l2(&st->net, src_mac, ZMESH_ETH_P_1905,
 							 txbuf, txlen);
 			}
@@ -7138,7 +7348,7 @@ static void renew_profile_loaded(struct zmeshd_state *st)
 		  nr_crc32_step(0xFFFFFFFFU, &st->fh, sizeof(st->fh));
 	crc_bh = nr_crc32_step(0xFFFFFFFFU, &st->bh, sizeof(st->bh));
 	/* 11r is not in it: FT_CONFIG changes that without a new M2 */
-	pol = ((uint32_t)st->roam_cfg.mobility_domain << 8) |
+	pol = ((uint32_t)zmeshd_ft_mdid(st) << 8) |
 	      (st->roam_cfg.roam_11k ? 1U : 0U) | (st->roam_cfg.roam_11v ? 2U : 0U);
 	changed = crc != st->profile_crc;
 	for (i = 0U; i < ZMESH_MAX_NODES; ++i) {
@@ -7851,7 +8061,7 @@ static void format_roam_status_json(struct zmeshd_state *st, char *out, size_t o
 	if (!st || !out || out_sz < 256U)
 		return;
 	zmeshd_reconcile_ft_state(st, zmesh_mono_ms());
-	mdid = st->roam_cfg.mobility_domain ? st->roam_cfg.mobility_domain : 0x5A4DU;
+	mdid = zmeshd_ft_mdid(st);
 	zmesh_json_escape(ereason, sizeof(ereason), st->ft_block_reason);
 	for (i = 0U; i < ZMESH_STA_CACHE_SLOTS; ++i) {
 		if (st->roam.sta_cache[i].used)
@@ -8939,6 +9149,7 @@ static struct zmeshd_state *zmeshd_state_alloc(void)
 	zmeshd_local_hapd_init(&st->local_hapd, "/var/run/hostapd", "/var/run/zmesh");
 	st->local_hapd.on_sta_ev = on_local_hapd_sta_ev;
 	st->local_hapd.on_btm_resp = on_local_hapd_btm_resp;
+	st->local_hapd.on_beacon_resp = on_local_hapd_beacon_resp;
 	st->local_hapd.cb_ctx = st;
 	zmeshd_roam_init(&st->roam);
 	return st;

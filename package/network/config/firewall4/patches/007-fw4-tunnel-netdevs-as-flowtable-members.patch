@@ -23,7 +23,7 @@ diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
 index 764b9fc..1ebbef8 100644
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -470,6 +470,35 @@ function resolve_lower_devices(devstatus, devname) {
+@@ -468,6 +468,35 @@ function resolve_lower_devices(devstatus, devname) {
  	return devs;
  }
  
@@ -59,7 +59,7 @@ index 764b9fc..1ebbef8 100644
  function nft_json_command(...args) {
  	let cmd = [ "/usr/sbin/nft", "--terse", "--json", ...args ];
  	let nft = fs.popen(join(" ", cmd), "r");
-@@ -564,10 +593,17 @@ return {
+@@ -543,10 +572,17 @@ return {
  			return null;
  
  		/* Software-only bridge ports and PPP carriers must not disable
@@ -79,7 +79,7 @@ index 764b9fc..1ebbef8 100644
  
  		if (!length(devices) || !nft_try_hw_offload(devices)) {
  			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
-@@ -596,6 +632,12 @@ return {
+@@ -575,6 +611,12 @@ return {
  
  			devices = [];
  
@@ -92,7 +92,7 @@ index 764b9fc..1ebbef8 100644
  			for (let zone in this.zones()) {
  				for (let device in zone.related_physdevs) {
  					let lowers = resolve_lower_devices(devstatus, device);
-@@ -603,7 +645,9 @@ return {
+@@ -582,7 +624,9 @@ return {
  
  					for (let cand in cands) {
  						if (fs.access(`/sys/class/net/${cand}`) &&
@@ -103,7 +103,7 @@ index 764b9fc..1ebbef8 100644
  							push(devices, cand);
  					}
  				}
-@@ -2062,6 +2106,8 @@ return {
+@@ -2008,6 +2052,8 @@ return {
  			disable_ipv6: [ "bool", null, UNSUPPORTED ],
  			flow_offloading: [ "bool", "0" ],
  			flow_offloading_hw: [ "bool", "0" ],

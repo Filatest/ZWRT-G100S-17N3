@@ -25,16 +25,12 @@ boot() {
 
 	mkdir -p /var/lock
 	chmod 1777 /var/lock
-	mkdir -p /var/log
-	mkdir -p /var/run
+	mkdir -p /var/log /var/run
 	ln -s /var/run /run
 	ln -s /var/lock /run/lock
-	mkdir -p /var/state
-	mkdir -p /var/tmp
-	mkdir -p /tmp/.uci
+	mkdir -p /var/state /var/tmp /tmp/.uci
 	chmod 0700 /tmp/.uci
-	touch /var/log/wtmp
-	touch /var/log/lastlog
+	touch /var/log/wtmp /var/log/lastlog
 	mkdir -p /tmp/resolv.conf.d
 	touch /tmp/resolv.conf.d/resolv.conf.auto
 	ln -sf /tmp/resolv.conf.d/resolv.conf.auto /tmp/resolv.conf

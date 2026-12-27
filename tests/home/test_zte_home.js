@@ -52,6 +52,7 @@ const rpcdCSrc = fs.readdirSync(path.dirname(rpcdCPath))
 const otaRpcdSrc = fs.readFileSync(otaRpcdPath, 'utf8');
 const g100sCfg = fs.readFileSync(g100sCfgPath, 'utf8');
 const g100pCfg = fs.readFileSync(g100pCfgPath, 'utf8');
+const g100n6Cfg = fs.readFileSync(path.join(repoRoot, 'configs/g100p-17n6-istoreos-25.12.defconfig'), 'utf8');
 
 // Makefile invariants
 assert.match(makefile, /^PKG_NAME:=luci-app-zte-home$/m);
@@ -79,14 +80,13 @@ assert.equal(homeAcl.write, undefined, 'home readers must not inherit firmware w
 assert.doesNotMatch(jsSrc, /zte-apps\/card|callOtaStatus|\.exec(_direct)?\(|pollAppsOnce|poll\.stop\(/);
 assert.ok(ponAclJson['luci-app-zte-pon'].read.ubus['zte.pon'].includes('home'), 'luci-app-zte-pon ACL must also include zte.pon.home');
 
-// Both defconfigs must disable quickstart bloat and enable luci-app-zte-home while preserving iStore & ksmbd
-for (const [label, cfg] of [['G100S', g100sCfg], ['G100P', g100pCfg]]) {
-	assert.match(cfg, /^CONFIG_PACKAGE_luci-app-zte-home=y$/m, `${label}: luci-app-zte-home must be enabled`);
-	assert.match(cfg, /^# CONFIG_PACKAGE_quickstart is not set$/m, `${label}: quickstart must be disabled`);
-	assert.match(cfg, /^# CONFIG_PACKAGE_luci-app-quickstart is not set$/m, `${label}: luci-app-quickstart must be disabled`);
-	assert.match(cfg, /^# CONFIG_PACKAGE_luci-i18n-quickstart-zh-cn is not set$/m, `${label}: luci-i18n-quickstart-zh-cn must be disabled`);
-	assert.match(cfg, /^CONFIG_PACKAGE_luci-app-store=y$/m, `${label}: iStore must remain enabled`);
-	assert.match(cfg, /^CONFIG_PACKAGE_luci-app-ksmbd=y$/m, `${label}: ksmbd must remain enabled`);
+// The optional LuCI source is still tested here, but images ship only Ferro Web.
+for (const [label, cfg] of [['G100S', g100sCfg], ['G100P', g100pCfg], ['G100P-N6', g100n6Cfg]]) {
+	for (const pkg of ['ferro-web', 'zte-core', 'ksmbd-server', 'kmod-fs-ksmbd'])
+		assert.match(cfg, new RegExp('^CONFIG_PACKAGE_' + pkg + '=y$', 'm'), label + ': missing ' + pkg);
+	for (const pkg of ['luci-base', 'luci-app-zte-home', 'luci-app-store', 'quickstart', 'luci-app-quickstart'])
+		assert.match(cfg, new RegExp('^# CONFIG_PACKAGE_' + pkg + ' is not set$', 'm'), label + ': unexpected ' + pkg);
+	assert.doesNotMatch(cfg, /^CONFIG_PACKAGE_(?:luci(?:-[^=]*)?|quickstart|samba4[^=]*|unishare)=[ym]$/m, label);
 }
 
 // rpcd_zte_pon.c zero-fork & schema parity

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.0 Smart QoS Dual-Panel Workbench & Brand App Control
+// FerroOS 6.1.1 Smart QoS Dual-Panel Workbench & Brand App Control
 
+import { createNpuPanel } from './npu.js';
 import { readout } from '../../lib/readout.js';
 import {
   h, clearEl, createAutoRefresh, preserveUiState, fmtBytes, fmtBitRate, fmtTimestamp,
@@ -271,22 +272,22 @@ function renderQueueSpectrum(queues, totalFlows, totalBytes, selection) {
       type: 'button',
       class: 'npu-ch',
       title: `${q.code} ${q.label} · ${q.desc}`,
-      onClick: () => { selection.idx = idx; paintDetail(idx); },
+      onClick: () => { selection.idx = idx; detail.hidden = false; paintDetail(idx); },
     },
     h('div', { class: 'npu-ch-top' },
       h('span', { class: 'npu-ch-code mono t-micro' }, q.code),
-      renderBadge(q.isSp ? 'info' : 'muted', q.isSp ? 'SP 优先' : `W${q.weight}`)),
+      q.isSp ? renderBadge('info', 'SP 优先') : null),
     h('div', { class: 'npu-ch-meter', style: { '--fill': `${fill.toFixed(1)}%`, '--bar': q.bar } },
       h('i', { class: 'npu-ch-fill' })),
     h('div', { class: 'npu-ch-meta' },
       h('span', { class: 'mono t-caption npu-ch-pct' }, `${pct.toFixed(1)}%`),
-      h('span', { class: 't-micro t-muted npu-ch-lbl' }, q.shortLabel),
-      h('span', { class: 'mono t-micro t-muted npu-ch-stat' }, q.bytes > 0 ? fmtBytes(q.bytes) : `${fmtCount(q.flows)}流`)));
+      h('span', { class: 'npu-ch-lbl' }, q.shortLabel)));
     cols.push(col);
     return col;
   }));
 
-  paintDetail(activeIdx);
+  if (selection.idx != null) paintDetail(activeIdx);
+  else detail.hidden = true;
   return h('div', { class: 'npu-spec stack' }, grid, detail);
 }
 
@@ -324,7 +325,18 @@ function lowlatDetails(ctx, readOnly) {
 }
 
 async function renderQosView(ctx, reload, readOnly = false) {
-  const data = await ctx.api.get('/api/traffic/qos');
+  const [qos, stats] = await Promise.allSettled([
+    ctx.api.get('/api/traffic/qos'), readOnly ? null : ctx.api.get('/api/traffic/npu'),
+  ]);
+  const npu = createNpuPanel(ctx, stats.value, readOnly);
+  if (qos.status === 'rejected') {
+    const error = h('div');
+    showErr(error, '流控数据加载失败', qos.reason, reload);
+    const fallback = h('div', { class: 'stack' }, npu, error);
+    fallback._cleanup = () => npu._cleanup?.();
+    return fallback;
+  }
+  const data = qos.value;
   const sqmLive = data?.sqm_live || {};
   const ar = sqmLive.autorate || {};
   const liveCfg = sqmLive.config || {};
@@ -382,7 +394,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
 
   function sync() {
     const sc = QOS_SCENARIOS.find((s) => s.id === scId) || QOS_SCENARIOS[0];
-    scDesc.textContent = sc.desc;
+    scDesc.title = sc.desc;
     for (const [id, b] of scBtns) {
       b.className = `scenario-pill ${id === scId ? 'active' : ''}`.trim();
       b.setAttribute('aria-pressed', id === scId ? 'true' : 'false');
@@ -445,7 +457,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
   }
   for (const sc of QOS_SCENARIOS) {
     scBtns.set(sc.id, h('button', {
-      type: 'button', class: 'scenario-pill', disabled: readOnly,
+      type: 'button', class: 'scenario-pill', title: sc.desc, disabled: readOnly,
       onClick: () => {
         scId = sc.id; enChk.checked = sc.enabled; arChk.checked = sc.autorate;
         if (availCc.includes(sc.tcp_cc)) ccSel.value = sc.tcp_cc;
@@ -460,7 +472,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
   const effU = Number(liveCfg.effective_upload || 0) > 0 ? Math.round(Number(liveCfg.effective_upload) / 100) / 10 : 0;
   const effD = Number(liveCfg.effective_download || 0) > 0 ? Math.round(Number(liveCfg.effective_download) / 100) / 10 : 0;
   const bwVal = !init.enabled ? '已关闭' : (init.upMbps || init.downMbps) ? `↓${init.downMbps || '不限'}M / ↑${init.upMbps || '不限'}M` : '智能分级 · 不限速';
-  const bwSub = !init.enabled ? '不执行 SQM 队列整形' : (effU || effD) ? `${curSc.label} · 实效 ↓${effD || '不限'}M / ↑${effU || '不限'}M` : `${curSc.label} · ${qStats.qosAvail ? '已收到队列统计' : '等待队列统计'}`;
+  const bwSub = effU || effD ? '实效 ↓' + (effD || '不限') + 'M / ↑' + (effU || '不限') + 'M' : curSc.label;
 
   const standby = !init.enabled ? '流控未开启' : (!init.upMbps && !init.downMbps) ? '填写上下行带宽基线后生效' : Array.isArray(data?.autorate_reflectors) && data.autorate_reflectors.length ? `探测节点 ${data.autorate_reflectors.join(' / ')}` : '等待探测数据';
   const statusPill = h('span', { class: `badge badge-${init.enabled ? (qStats.qosAvail ? 'ok' : 'info') : 'muted'}` },
@@ -480,10 +492,10 @@ async function renderQosView(ctx, reload, readOnly = false) {
     clearEl(rttTile);
     clearEl(queueTile);
     rttTile.appendChild(renderStatTile('实时链路延迟', measured ? Number(live.rtt_ms).toFixed(1) + ' ms' : live?.running ? '探测中' : init.autorate ? '待机中' : '未开启',
-      measured ? `基准 ${base ?? '—'} ms · 偏差 ${delta ?? '—'} ms` : init.autorate ? standby : '开启后自动抑制满载缓冲膨胀',
+      measured ? `基准 ${base ?? '—'} ms · 偏差 ${delta ?? '—'} ms` : init.autorate ? standby : '开启动态调速后测量',
       measured && delta != null ? (Number(delta) > 25 ? 'warn' : 'ok') : 'neutral'));
     queueTile.appendChild(renderStatTile('拥塞与空口调度', `${init.tcp_cc.toUpperCase()} · ${aqlText(init.aql_mode)}`,
-      stats.qosAvail ? `8 队列 ${fmtCount(stats.totalFlows)} 活跃流 · ${fmtBytes(stats.totalBytes)}` : '等待活跃流量进入队列',
+      stats.qosAvail ? '硬件队列运行中' : '等待队列采样',
       stats.qosAvail ? 'info' : 'neutral'));
   };
   paintReadings(qStats, ar);
@@ -531,7 +543,7 @@ async function renderQosView(ctx, reload, readOnly = false) {
       ? h('div', { class: 'spread t-caption' },
         h('span', null, `自适应调速：${curAr.state || '运行中'} · ↓${Math.round(Number(curAr.dl_kbps || 0) / 1000)}M / ↑${Math.round(Number(curAr.ul_kbps || 0) / 1000)}M`),
         h('span', { class: 'mono' }, `队列深度 ↑${curAr.ul_qlen ?? 0} / ↓${curAr.dl_qlen ?? 0}`))
-      : h('span', null, '实时采自硬件 8 队列调度引擎；点击任一队列柱可查看流计数与字节明细。'));
+      : h('span', null, '选择队列查看明细'));
   };
   paintQFoot(ar);
 
@@ -557,7 +569,8 @@ async function renderQosView(ctx, reload, readOnly = false) {
   }
 
   const qosWrap = h('div', { class: 'stack' });
-  qosWrap._sseBusy = () => busy || isDirty();
+  qosWrap._sseBusy = () => busy || isDirty() || npu._sseBusy();
+  qosWrap._cleanup = () => npu._cleanup?.();
   createAutoRefresh({
     root: qosWrap,
     ctx,
@@ -572,19 +585,19 @@ async function renderQosView(ctx, reload, readOnly = false) {
     h('div', { class: 'stack' },
       legacyBalanced ? renderAlert('warn', '检测到旧版均衡配置', '旧版模式不启用应用分级；点击「保存并应用」将升级为智能均衡调度。') : null,
       h('div', { class: 'grid-2' },
-        renderField('宽带下行带宽 (Mbps)', dnIn, '0 表示不限速（仅启用队列优先级）'),
-        renderField('宽带上行带宽 (Mbps)', upIn, '0 表示不限速；建议填实测带宽 90%~95%')
+        renderField('下行带宽 · Mbps', dnIn, '0 表示不限速'),
+        renderField('上行带宽 · Mbps', upIn, '0 表示不限速')
       ),
-      renderSwitchRow('启用硬件智能流控 (SQM)', '自动识别应用并按 8 级硬件队列分流整形，抑制排队抖动', enChk),
-      renderSwitchRow('动态延迟调速 (Autorate)', arHint, arChk),
+      renderSwitchRow('硬件智能流控', '按应用分配队列，减少排队延迟', enChk),
+      renderSwitchRow('动态调速', arHint, arChk),
       rttMeterHost
     )
   );
 
   const rightTuneCard = renderCard(
-    cardHead('高级调优与低延迟', renderBadge('muted', '对称低抖动'), advMeta),
+    cardHead('低延迟调优', null, advMeta),
     h('div', { class: 'stack' },
-      h('div', { class: 'field' }, h('label', null, '无线空口低延迟档位 (Adaptive AQL)'), aqlSeg),
+      h('div', { class: 'field' }, h('label', null, '无线调度 · AQL'), aqlSeg),
       h('div', { class: 'grid-2' },
         renderField('TCP 拥塞控制算法', ccSel),
         renderField('ECN 显式拥塞通知', ecnSel)
@@ -601,10 +614,11 @@ async function renderQosView(ctx, reload, readOnly = false) {
   }, leftBwCard, rightTuneCard);
 
   for (const child of [
+    npu,
     h('div', { class: 'stat-grid traffic-strip' },
-      renderStatTile('智能流控与带宽', bwVal, bwSub, init.enabled ? 'ok' : 'neutral'),
+      renderStatTile('上下行带宽', bwVal, bwSub, init.enabled ? 'ok' : 'neutral'),
       rttTile, queueTile),
-    renderCard(cardHead('硬件 8 队列实时频谱', qBadge, qMetaRight), qBody, qFoot),
+    renderCard(cardHead('硬件队列', qBadge, qMetaRight), qBody, qFoot),
     h('div', { class: 'scenario-bar' },
       h('div', null, h('div', { class: 'row' }, h('strong', { class: 't-sub' }, '流控运行场景'), dirtyBadge), scDesc),
       h('div', { class: 'scenario-pills' }, ...scBtns.values())

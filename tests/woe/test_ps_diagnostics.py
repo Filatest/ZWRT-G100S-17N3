@@ -8,8 +8,15 @@ import unittest
 
 
 PATCH_DIR = Path(__file__).resolve().parents[2] / "package/kernel/mac80211/patches/subsys"
-PATCH, = PATCH_DIR.glob("382-*.patch")
-STA, PHY = PATCH.read_text().split("+++ b/net/mac80211/debugfs.c\n")
+SNAPSHOTS = list(PATCH_DIR.glob("382-*.patch"))
+if SNAPSHOTS:
+    PATCH, = SNAPSHOTS
+    STA, PHY = PATCH.read_text().split("+++ b/net/mac80211/debugfs.c\n")
+else:
+    DRIVER = (PATCH_DIR.parents[2] / "mt76/woe/zte_woe.c").read_text()
+    REPORT = DRIVER[DRIVER.rindex("n += scnprintf(", 0, DRIVER.index('"ps_gate:')):
+                    DRIVER.index("return n;", DRIVER.index('"ps_gate:'))]
+
 
 
 def image(hunk, sign):
@@ -190,17 +197,103 @@ int main(void)
 """
 
 
+# The private AQM callbacks are gone. Exercise the bounded, read-only
+# counter snapshot that is actually exported by zte_woe.c.
+NATIVE = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t ktime_t;
+typedef int spinlock_t;
+struct delayed_work { int queued; };
+struct mutex { int busy; };
+#define ETH_ALEN 6
+#define MT7996_ZTE_WOE_WTBL_MAX 1024
+#define DECLARE_BITMAP(name,n) bool name[n]
+#define READ_ONCE(v) (*(volatile __typeof__(v) *)&(v))
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+@TYPES@
+struct mt7996_zte_woe_ctx { struct mt7996_woe_ps ps; };
+static int scnprintf(char *dst, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(dst, size, fmt, ap);
+    va_end(ap);
+    assert(n >= 0 && size > 0);
+    return (size_t)n < size ? n : (int)(size-1);
+}
+static unsigned report(struct mt7996_zte_woe_ctx *ctx, char *buf, unsigned PAGE_SIZE) {
+    unsigned n = 0, i;
+    @REPORT@
+    return n;
+}
+int main(void) {
+    struct mt7996_zte_woe_ctx ctx = { .ps = {
+        .rx=1,.mcu=2,.updates=3,.stale=4,.errors=5,.capped=6,.clears=7,.deferred=8,
+        .peak=9,.forced=10,.expired=11,.queue_us=12,.apply_us=13,.nodev=14,.reaped=15
+    }};
+    char bytes[8193];
+    unsigned n = report(&ctx, bytes, 8192);
+    assert(n == strlen(bytes));
+    assert(!strcmp(bytes, "ps_gate: rx=1 mcu=2 updates=3 stale=4 errors=5\n"
+        "ps_drain: capped=6 clears=7 deferred=8 peak=9 forced=10 expired=11\n"
+        "ps_timing: queue_max_us=12 apply_max_us=13 nodev=14 reaped=15\nps_tcf: enabled=0\n"));
+    ctx.ps.tcf = true;
+    ctx.ps.peers[0] = (struct mt7996_woe_ps_peer){
+        .bound=true, .wcid=9, .tcf_cookie=UINT32_MAX, .applied=true, .wanted=false,
+        .backoffs=14, .idm_waits=15, .dmad_waits=16
+    };
+    ctx.ps.peers[1].wcid=2;
+    ctx.ps.peers[30]=ctx.ps.peers[0];
+    n = report(&ctx, bytes, 8192);
+    assert(n == strlen(bytes) && strstr(bytes, "ps_tcf: enabled=1\n"));
+    assert(strstr(bytes, "port=16 wcid=9 cookie=4294967295 applied=1 wanted=0 backoffs=14 idm_wait=15 dmad_wait=16\n"));
+    assert(strstr(bytes, "port=46 wcid=9") && !strstr(bytes, "port=17"));
+    for (unsigned size=1; size<=n+1; size++) {
+        char shortbuf[8193];
+        memset(shortbuf, 0x5a, sizeof(shortbuf));
+        assert(report(&ctx, shortbuf, size) == size-1);
+        assert(shortbuf[size-1] == 0 && shortbuf[size] == 0x5a);
+        assert(!memcmp(bytes, shortbuf, size-1));
+    }
+    return 0;
+}
+"""
+
+
 class Diagnostics(unittest.TestCase):
     def test_snapshot_and_short_reads(self):
+        if SNAPSHOTS:
+            program = "\n".join((STUBS, callbacks(), CHECK))
+        else:
+            types = DRIVER[DRIVER.index("#define MT7996_PS_BASE"):DRIVER.index("struct mt7996_zte_woe_ctx {")]
+            types = types[:types.index("static inline unsigned int")] + types[types.index("struct mt7996_woe_ps {"):]
+            program = NATIVE.replace("@TYPES@", types).replace("@REPORT@", REPORT)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "aqm"
             subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Werror",
                             "-Wno-sign-compare", "-x", "c", "-", "-o", exe],
-                           input="\n".join((STUBS, callbacks(), CHECK)),
+                           input=program,
                            text=True, check=True)
             subprocess.run([exe], timeout=5, check=True)
 
     def test_phy_counter_order(self):
+        if not SNAPSHOTS:
+            self.assertEqual(re.findall(r"READ_ONCE\(ctx->ps\.(\w+)\)", REPORT), [
+                "rx", "mcu", "updates", "stale", "errors", "capped", "clears", "deferred",
+                "peak", "forced", "expired", "queue_us", "apply_us", "nodev", "reaped",
+            ])
+            self.assertEqual(re.findall(r"READ_ONCE\(p->(\w+)\)", REPORT), [
+                "bound", "wcid", "tcf_cookie", "applied", "wanted", "backoffs", "idm_waits", "dmad_waits",
+            ])
+            return
         self.assertEqual(re.findall(r"fq->(\w+),", image(PHY, "+")),
                          ["flows_cnt", "backlog", "overlimit", "overmemory",
                           "collisions", "memory_usage", "memory_limit"])

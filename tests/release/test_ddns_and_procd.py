@@ -730,6 +730,57 @@ printf "%s|%s" "$rc" "$update_script"
         self.assertEqual(normalized[0], normalized[1])
         self.assertEqual(normalized[0], normalized[2])
 
+    def test_dnsmasq_optimistic_cache_template(self):
+        init = ROOT / 'package/network/services/dnsmasq/files/dnsmasq.init'
+        functions = ROOT / 'package/base-files/files/lib/functions.sh'
+        text = init.read_text()
+        self.assertEqual(text.count('dnsmasq_cache_config "$cfg"'), 1)
+        command = text.split('procd_set_param command ', 1)[1].split('procd_close_instance', 1)[0]
+        self.assertIn('[ -n "$stale_cache_arg" ] && procd_append_param command "$stale_cache_arg"', command)
+        # Exercise real UCI helpers and init rendering, never invoke start_service.
+        probe = r'''
+            IPKG_INSTROOT=/nonexistent
+            . "$1"
+            . "$2"
+            CONFIGFILE_TMP="$3"
+            dnsmasq_features=" DHCP DNSSEC "
+            config_set primary cachesize 2000
+            config_set primary optimistic_cache "$4"
+            dnsmasq_cache_config primary
+            [ -z "$stale_cache_arg" ] || printf '%s\n' "$stale_cache_arg"
+            dnsmasq_cache_config guest
+            [ -z "$stale_cache_arg" ]
+        '''
+        with tempfile.TemporaryDirectory(prefix='dnsmasq-cache-') as td:
+            config = Path(td) / 'dnsmasq.conf'
+            binary = os.environ.get('FERRO_TEST_DNSMASQ')
+            for val in ['', '0', '1', 'true', '0 --use-stale-cache=0', 'bogus']:
+                with self.subTest(val=val):
+                    config.write_text('')
+                    res = subprocess.run(
+                        ['bash', '-c', probe, 'bash', str(functions), str(init), str(config), val],
+                        capture_output=True, text=True, check=True,
+                    )
+                    args = res.stdout.splitlines()
+                    self.assertEqual(args, ['--use-stale-cache=60'] if val in ('1', 'true') else [])
+                    rendered = 'cache-size=2000\n' + ('# procd --use-stale-cache=60\n' if args else '')
+                    self.assertEqual(config.read_text(), rendered)
+                    # A custom directive must remain authoritative, not produce
+                    # "illegal repeated keyword". Hosts need no system dnsmasq.
+                    if binary:
+                        for custom in ['', 'use-stale-cache=30\n']:
+                            config.write_text(rendered + custom)
+                            subprocess.run(
+                                [binary, '--test', '-C', str(config), *args],
+                                capture_output=True, text=True, check=True,
+                            )
+            if binary:
+                invalid = subprocess.run(
+                    [binary, '--test', '-C', os.devnull, '--use-stale-cache=-1'],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(invalid.returncode, 0)
+
     def test_dnsmasq_init_load_features_multiline_version_and_cache_guard(self):
         dnsmasq_init = ROOT / 'package/network/services/dnsmasq/files/dnsmasq.init'
         subprocess.run(['sh', '-n', str(dnsmasq_init)], check=True)

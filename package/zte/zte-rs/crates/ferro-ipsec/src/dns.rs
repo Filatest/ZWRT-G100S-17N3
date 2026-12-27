@@ -13,7 +13,7 @@ use ferro_common::atomic_io;
 use ferro_common::json::JsonValue;
 use ferro_common::uci::UciPackage;
 
-use crate::config::IpsecGwConfig;
+use crate::config::{parse_cidr_v4, parse_cidr_v6, IpsecGwConfig};
 use crate::sys::{resolve_root, CmdRunner};
 
 pub const DNS_PRE_JSON: &str = "/etc/ipsec-gw/dns.pre.json";
@@ -545,6 +545,103 @@ pub fn apply_dhcp_dns_state(
         DNSMASQ_RESTART_TIMEOUT_MS,
     );
     Ok(())
+}
+
+/// Check if an IP/IP#port token falls inside the configured IPsec tunnel CIDR (e.g. `10.250.0.1` in `10.250.0.2/30`).
+pub fn is_tunnel_subnet_ip(raw: &str, cfg: &IpsecGwConfig) -> bool {
+    let ip_part = raw.split('#').next().unwrap_or(raw).trim();
+    match ip_part.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => parse_cidr_v4(&cfg.tunnel_v4).is_ok_and(|(net, plen)| {
+            let mask = if plen == 0 { 0 } else { !0u32 << (32 - plen) };
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        }),
+        Ok(IpAddr::V6(ip)) => parse_cidr_v6(&cfg.tunnel_v6).is_ok_and(|(net, plen)| {
+            let mask = if plen == 0 { 0 } else { !0u128 << (128 - plen) };
+            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        }),
+        Err(_) => false,
+    }
+}
+
+/// Seamless DNS fail-open during `DegradedBypass`:
+/// - NEVER modifies `/etc/config/ipsec_gw` and NEVER deletes `/etc/ipsec-gw/dns.pre.json` or drop-in files.
+/// - Temporarily detaches `/etc/ipsec-gw/dnsmasq.d` (which may pin unreachable tunnel IP `10.250.0.1`),
+///   enables ISP resolv (`noresolv='0'`), and sets `server` to direct `cn_dns` (dropping tunnel-subnet IPs).
+/// - Strictly idempotent: zero restarts when already in fail-open DNS state.
+/// - On recovery, calling `apply_dhcp_dns_state()` cleanly restores normal tunnel DNS while preserving `dns.pre.json`.
+pub fn apply_failopen_dns_state(
+    root: &Path,
+    cfg: &IpsecGwConfig,
+    runner: &dyn CmdRunner,
+) -> Result<bool, String> {
+    let dhcp_path = resolve_root(root, "/etc/config/dhcp");
+    if !dhcp_path.exists() {
+        return Ok(false);
+    }
+    let mut pkg = UciPackage::load(root, "dhcp")
+        .map_err(|e| format!("failed loading /etc/config/dhcp: {e}"))?;
+    let spec = "@dnsmasq[0]";
+    if pkg.resolve_section(spec).is_none() {
+        return Ok(false);
+    }
+
+    // Remove managed confdir temporarily (files on disk remain untouched for instant auto-restore).
+    if pkg.get(spec, "confdir") == Some(DNSMASQ_CONFDIR) {
+        pkg.delete_option(spec, "confdir");
+    } else {
+        let confdirs = pkg.get_list(spec, "confdir");
+        if confdirs.contains(&DNSMASQ_CONFDIR) {
+            let kept: Vec<String> = confdirs
+                .into_iter()
+                .filter(|c| *c != DNSMASQ_CONFDIR)
+                .map(str::to_string)
+                .collect();
+            if kept.is_empty() {
+                pkg.delete_option(spec, "confdir");
+            } else {
+                let refs: Vec<&str> = kept.iter().map(String::as_str).collect();
+                pkg.set_list(spec, "confdir", &refs);
+            }
+        }
+    }
+
+    pkg.set(spec, "noresolv", "0");
+
+    let mut direct_servers: Vec<String> = Vec::new();
+    let cn = cfg.cn_dns.trim();
+    if !cn.is_empty() && !is_tunnel_subnet_ip(cn, cfg) {
+        direct_servers.push(cn.to_string());
+    }
+    if direct_servers.is_empty() {
+        pkg.delete_option(spec, "server");
+    } else {
+        let refs: Vec<&str> = direct_servers.iter().map(String::as_str).collect();
+        pkg.set_list(spec, "server", &refs);
+        if let Some(mut pre) = load_dns_pre_state(root) {
+            let mut pre_dirty = false;
+            for ns in &direct_servers {
+                if !pre.applied_overseas_dns.iter().any(|x| x == ns) {
+                    pre.applied_overseas_dns.push(ns.clone());
+                    pre_dirty = true;
+                }
+            }
+            if pre_dirty {
+                save_dns_pre_state(root, &pre)?;
+            }
+        }
+    }
+
+    let dirty = pkg
+        .save_if_dirty()
+        .map_err(|e| format!("failed saving /etc/config/dhcp for fail-open: {e}"))?;
+    if dirty {
+        let _ = runner.run(
+            "/etc/init.d/dnsmasq",
+            &["restart"],
+            DNSMASQ_RESTART_TIMEOUT_MS,
+        );
+    }
+    Ok(dirty)
 }
 
 /// Returns `true` when `servers` contains at least one global (non-domain-scoped) upstream server.

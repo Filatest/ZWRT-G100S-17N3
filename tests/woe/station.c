@@ -81,7 +81,11 @@ int main(void)
 					   .vport = 16, .ifindex = 7};
 	eth->woe_ops = &zx279133_mtk_woe_ops;
 	eth->hardware_prepared = eth->wifi_woe_hw_active = eth->wifi_woe_ppu_armed = true;
-	assert(zte_wifi_mld5_add(&dev, dev.dev_addr, 9, 1, first, true) == -ENODEV);
+	/* Legacy APs may use the interface BSSID, but never as the peer.
+	 * A dry run must leave both interfaces unclaimed. */
+	assert(zte_wifi_mld5_add(&dev, dev.dev_addr, 9, 1, dev.dev_addr, true) == -EINVAL);
+	assert(zte_wifi_mld5_add(&dev, dev.dev_addr, 9, 1, first, false) == 17);
+	assert(!sl->mld5_pinned && !new->valid && zx279133_wifi_woe_tables_empty());
 	sl->isolate = true;
 	assert(zte_wifi_mld5_add(&dev, other, 9, 1, first, true) == -ENODEV);
 	sl->isolate = false;

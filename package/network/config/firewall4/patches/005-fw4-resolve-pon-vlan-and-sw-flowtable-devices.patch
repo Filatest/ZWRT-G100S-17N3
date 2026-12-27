@@ -13,7 +13,7 @@ Subject: [PATCH] fw4: resolve implicit/arbitrary VLAN lower devices and SW flowt
 ---
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -430,9 +430,18 @@
+@@ -428,9 +428,18 @@
  	let devs = [];
  
  	if (dir) {
@@ -35,7 +35,7 @@ Subject: [PATCH] fw4: resolve implicit/arbitrary VLAN lower devices and SW flowt
  
  		switch (devtype) {
  		case 'vlan':
-@@ -443,6 +452,9 @@
+@@ -441,6 +450,9 @@
  			while ((e = dir.read()) != null)
  				if (index(e, "lower_") === 0)
  					push(devs, ...resolve_lower_devices(devstatus, substr(e, 6)));
@@ -45,7 +45,7 @@ Subject: [PATCH] fw4: resolve implicit/arbitrary VLAN lower devices and SW flowt
  
  			break;
  
-@@ -574,12 +586,28 @@
+@@ -553,12 +565,28 @@
  		let devices = this.resolve_hw_offload_devices();
  
  		if (!devices) {
@@ -78,7 +78,7 @@ Subject: [PATCH] fw4: resolve implicit/arbitrary VLAN lower devices and SW flowt
  
  			devices = sort(uniq(devices));
  		}
-@@ -2133,12 +2161,17 @@
+@@ -2077,12 +2105,17 @@
  					});
  				}
  

@@ -70,6 +70,27 @@ node_radio_cfg_json() {
 	printf '%s' "$node_radio_json"
 }
 
+# Clients bound to a node or band on the pages
+_zmesh_append_client_pin() {
+	local _sec="$1" _m _n _b
+	config_get _m "$_sec" mac
+	config_get _n "$_sec" pinned_node
+	config_get _b "$_sec" pinned_band
+	[ -n "$_n$_b" ] || return 0
+	case "$_m" in ??:??:??:??:??:??) ;; *) return 0 ;; esac
+	case "$_n" in ""|??:??:??:??:??:??) ;; *) return 0 ;; esac
+	case "$_m$_n" in *[!0-9A-Fa-f:]*) return 0 ;; esac
+	case "$_b" in 2g|5g) ;; *) _b="" ;; esac
+	client_pin_json="${client_pin_json:+$client_pin_json, }{\"mac\": \"$_m\", \"node\": \"$_n\", \"band\": \"$_b\"}"
+}
+
+client_pins_json() {
+	local client_pin_json=""
+
+	config_foreach _zmesh_append_client_pin client
+	printf '%s' "$client_pin_json"
+}
+
 generate_json_config() {
 	local role bridge ssid psk enc ubus_pass mod_dir profile_dir hook_dir
 	local smart_connect mlo_enable band_steering roam_11k roam_11v roam_11r
@@ -77,7 +98,7 @@ generate_json_config() {
 	local roam_hysteresis roam_cooldown roam_auto_steer roam_force fast_roam_offload
 	local wps_gate_1905 fttr_auto_enroll
 	local ssid_5g psk_5g enc_5g ssid_5gh psk_5gh enc_5gh
-	local essid_suffix hidden wifi5_compat beacon_interval zte_acd
+	local essid_suffix hidden wifi5_compat beacon_interval zte_acd arch_mode local_model
 	local txpower_2g txpower_5g max_hop
 	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
 	local backhaul_policy backhaul_channel mesh_id mesh_key
@@ -127,6 +148,8 @@ generate_json_config() {
 	config_get_bool wifi5_compat global wifi5_compat 0
 	# Stock ZTE agents: M2 Manufacturer = theirs, so they run ACD queries
 	config_get_bool zte_acd global zte_acd 0
+	config_get arch_mode global arch_mode 'zmesh_hybrid'
+	local_model="$(tr -d '\r\n' 2>/dev/null < /tmp/sysinfo/model || true)"
 	config_get beacon_interval global beacon_interval '100'
 	case "$beacon_interval" in ''|*[!0-9]*) beacon_interval=100 ;; esac
 	config_get txpower_2g global txpower_2g '0'
@@ -236,7 +259,8 @@ generate_json_config() {
 	fi
 
 	mkdir -p "$RUN_DIR"
-	chmod 700 "$RUN_DIR" 2>/dev/null || true
+	# hostapd (user network) answers on sockets in it; the files are 0600
+	chmod 755 "$RUN_DIR" 2>/dev/null || true
 	(
 		umask 077
 		cat > "${CONF_JSON}.tmp.$$" <<EOF
@@ -275,6 +299,8 @@ generate_json_config() {
   "hidden": $hidden,
   "wifi5_compat": $wifi5_compat,
   "zte_acd": $zte_acd,
+  "arch_mode": "$(json_escape "$arch_mode")",
+  "local_model": "$(json_escape "$local_model")",
   "beacon_interval": $beacon_interval,
   "txpower_2g": $txpower_2g,
   "txpower_5g": $txpower_5g,
@@ -292,7 +318,8 @@ generate_json_config() {
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
   "hook_dir": "$(json_escape "$hook_dir")",
-  "node_radio_cfg": [$(node_radio_cfg_json)]
+  "node_radio_cfg": [$(node_radio_cfg_json)],
+  "client_pins": [$(client_pins_json)]
 }
 EOF
 		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true

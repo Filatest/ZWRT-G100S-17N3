@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.0 Overview — Integrated Network Hero, High-Density Silicon Telemetry, Adaptive Backplane & Semantic Connections
+// Network topology, live resources and active connections.
 
 import {
   h, clearEl, createAutoRefresh, preserveUiState, ponInfo, fmtBytes, fmtBitRate, fmtSpeedPair, fmtDuration,
   fmtHwOffloadRatio, renderAlert, renderBadge, renderCard, renderDataTable,
-  renderTabs,
+  renderSignalBars, renderTabs,
 } from '../../lib/ui-kit.js';
 import {
   clientAccess, isMlo, isWifi, isWired,
 } from '../../lib/client-access.js';
 import { createCircuitPanel, instrument } from '../../lib/workbench.js';
+import { createRing, memoryShares, offloadPercent } from '../../lib/ring.js';
 import { svgEl as sEl } from '../../lib/dom.js';
 import {
   renderBrandLogoSvg, renderTopoNodeSvg, renderTopoBadgeSvg, renderUiIconSvg,
   renderDeviceIconSvg, renderAppIconSvg,
 } from '../../lib/icons.js';
+import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
 import { renderOverviewAppIcon } from './brands.js';
 import { renderPortVisualSvg } from './ports.js';
 import { overviewLink, optical, PON_STAGE_META, wanRates } from './link.js';
@@ -35,7 +37,6 @@ const btn = (c, l, onClick, ex) => h('button', { type: 'button', class: c, onCli
 const mb = (kb) => Math.round(+(kb || 0) / 1024);
 const pos = (v) => Math.max(0, +(v || 0));
 const clamp = (n) => Math.max(0, Math.min(100, Math.round(+(n || 0))));
-const tonePct = (p) => (p >= 85 ? 'danger' : p >= 70 ? 'warn' : 'ok');
 const probeRtt = value => {
   if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
   const ms = Number(value);
@@ -82,18 +83,6 @@ function makeBar(p = 0, t = 'blue') {
   return { el: root, update };
 }
 
-function makeCorePill(i) {
-  const l = el('span', 'mono', `CPU ${i}`), p = el('strong', 'mono', '--'), bar = makeBar(0, 'auto');
-  return {
-    el: el('div', 'core-pill', el('div', 'core-pill-top', l, p), bar.el),
-    update(mhz, pct) {
-      txt(l, mhz ? `CPU ${i} · ${mhz}M` : `CPU ${i}`);
-      txt(p, pct != null ? `${pct}%` : '--');
-      bar.update(pct ?? 0, 'auto');
-    },
-  };
-}
-
 function thermalMeta(v) {
   if (v == null || Number.isNaN(+v)) return { n: null, tone: 'muted', label: '未采集', color: 'var(--muted)', bar: 'blue' };
   const n = +v;
@@ -135,33 +124,34 @@ function extractSys(ov) {
   const engNpu = eng.npu || {}, engWoe = eng.woe || null, engSec = eng.sec || null;
   const ferro6 = home.ferro6 || ov?.ferro6 || {};
 
-  const c0 = cpu.cpu0_pct != null ? clamp(cpu.cpu0_pct) : cpu.total_pct != null ? clamp(cpu.total_pct) : null;
-  const c1 = cpu.cpu1_pct != null ? clamp(cpu.cpu1_pct) : cpu.total_pct != null ? clamp(cpu.total_pct) : null;
+  const c0 = cpu.cpu0_pct != null ? clamp(cpu.cpu0_pct) : null;
+  const c1 = cpu.cpu1_pct != null ? clamp(cpu.cpu1_pct) : null;
   const cTot = cpu.total_pct != null ? clamp(cpu.total_pct) : c0 != null && c1 != null ? clamp((c0 + c1) / 2) : null;
-  const k0 = +(cpu.cpu0_khz || npu.system?.cpu_cur_khz || 0), k1 = +(cpu.cpu1_khz || k0 || 0);
-  const mTot = pos(mem.total_kb || ov?.memory?.total_kb);
-  const avail = mem.avail_kb ?? ov?.memory?.available_kb;
-  const mAv = pos(avail), mUsed = +(mem.used_kb ?? Math.max(0, mTot - mAv));
+  const k0 = +(cpu.cpu0_khz || npu.system?.cpu_cur_khz || 0), k1 = +(cpu.cpu1_khz || 0);
+  const mTot = pos(mem.total_kb ?? ov?.memory?.total_kb);
+  const avail = 'avail_kb' in mem ? mem.avail_kb : ov?.memory?.available_kb;
+  const mAv = pos(avail);
   const mReading = mTot > 0 ? `${avail == null ? '--' : mb(mAv)} / ${mb(mTot)} MB` : '未采集';
-  const physical = pos(mem.physical_kb ?? ov?.memory?.physical_kb);
-  const reserved = pos(mem.hw_reserved_kb ?? ov?.memory?.hw_reserved_kb);
+  const layout = 'physical_kb' in mem || 'hw_reserved_kb' in mem ? mem : ov?.memory || {};
+  const shares = memoryShares(mTot, avail, layout.physical_kb, layout.hw_reserved_kb);
+  const physical = pos(layout.physical_kb), reserved = pos(layout.hw_reserved_kb);
+  const pools = layout.hw_pools_kb;
   const fixed = physical - mTot - reserved;
   const mLayout = physical > 0 && physical >= mTot
     ? [reserved > 0 && fixed >= 0 ? `硬件引擎独占 ${mb(reserved)} MB` : '', `物理总计 ${mb(physical)} MB`].filter(Boolean).join(' · ') : '';
   const mFixed = mTot > 0 && reserved > 0 && mb(fixed) > 0 ? `内核等固定占用约 ${mb(fixed)} MB` : '';
-  const mBuf = pos(mem.cached_kb ?? ov?.memory?.cached_kb) + pos(mem.buffers_kb ?? ov?.memory?.buffers_kb);
-  const mSlab = pos(mem.slab_kb ?? ov?.memory?.slab_kb);
-  const mFree = mem.free_kb != null ? pos(mem.free_kb) : Math.max(0, mAv - mBuf);
-  const mAct = mTot > 0 ? Math.max(0, mBuf > 0 || mSlab > 0 ? (mTot - mFree - mBuf - mSlab) : mUsed) : 0;
+  const cache = mem.cached_kb ?? ov?.memory?.cached_kb, buffers = mem.buffers_kb ?? ov?.memory?.buffers_kb;
+  const mBuf = cache == null && buffers == null ? null : pos(cache) + pos(buffers);
+  const mSlab = mem.slab_kb ?? ov?.memory?.slab_kb ?? null;
+  const mAct = mem.active_kb ?? ov?.memory?.active_kb ?? null;
 
   const npuTop = ov?.npu || {};
   const ctTot = +(homeNpu.conntrack_total ?? homeNpu.ct_total ?? engNpu.conntrack_total ?? off.conntrack_total ?? npuTop.ct_total ?? 0);
-  const hwF = +(off.conntrack_hw ?? homeNpu.conntrack_hw ?? npuTop.ct_hw_offload ?? 0);
+  const hwF = +(off.conntrack_hw ?? homeNpu.conntrack_hw ?? homeNpu.ct_hw_offload ?? npuTop.ct_hw_offload ?? 0);
   const ftTot = +(engNpu.flowtable_total ?? homeNpu.flowtable_total ?? off.flowtable_total ?? npuTop.flowtable_total ?? 0);
   const ftHw = +(engNpu.flowtable_hw ?? homeNpu.flowtable_hw ?? off.flowtable_hw ?? npuTop.flowtable_hw ?? 0);
-  const ftPctRaw = engNpu.flowtable_hw_pct ?? homeNpu.flowtable_hw_pct ?? off.flowtable_hw_pct ?? npuTop.flowtable_hw_pct;
-  const hasFt = ftTot > 0 && ftHw > 0;
-  const ftPct = hasFt ? clamp(ftPctRaw != null ? ftPctRaw : Math.round((ftHw * 100) / ftTot)) : 0;
+  const hasFt = ftTot > 0 && ftHw > 0 && ftHw <= ftTot;
+  const ftPct = hasFt ? clamp(offloadPercent(ftHw, ftTot)) : 0;
   const ddrF = +(engNpu.hw_flows ?? homeNpu.hw_flows ?? homeNpu.ddr_flows ?? off.hw_flows ?? (ftHw > 0 ? ftHw : hwF));
 
   const l2brPonBridges = +(npuTop.l2br_pon_bridges ?? off.l2br_pon_bridges ?? 0);
@@ -188,11 +178,10 @@ function extractSys(ov) {
     mhz0: k0 > 0 ? Math.round(k0 / 1000) : null, mhz1: k1 > 0 ? Math.round(k1 / 1000) : null,
     sirq: cpu.sirq_pct != null ? Math.round(+cpu.sirq_pct) : null, irq: cpu.irq_pct != null ? Math.round(+cpu.irq_pct) : null,
     gov: String(cpu.governor || npu.system?.cpu_gov || '').toLowerCase(),
-    mTot, mAv, mUsed, mAct, mBuf, mSlab, mReading, mLayout, mFixed,
-    mPct: mem.used_pct != null ? clamp(mem.used_pct) : mTot > 0 ? clamp((mUsed / mTot) * 100) : 0,
+    mTot, mAv, mAct, mBuf, mSlab, mReading, mLayout, mFixed, shares, pools,
     hwTot: ctTot, ctTot, hwF, ftTot, ftHw, ftPct, hasFt, ddrF, hwR: fmtHwOffloadRatio(hwF, ctTot),
     l2brPonBridges, l2brD13uArmed, l2brUnmappedRejects, offloadReceipt, l2Rejected, l2Active,
-    zcU: +(engNpu.zcam_used ?? homeNpu.zcam_used ?? off.zcam_used ?? npuTop.zcam_used ?? 0),
+    zcU: 'zcam_used' in homeNpu ? homeNpu.zcam_used : engNpu.zcam_used ?? off.zcam_used ?? npuTop.zcam_used ?? null,
     zcC: +(engNpu.zcam_max ?? homeNpu.zcam_capacity ?? off.zcam_capacity ?? npuTop.zcam_capacity ?? 0) || null,
     therms: [th.soc_c ?? npu.system?.temp_cpu_c, th.wifi5_c ?? npu.system?.temp_wifi5_c, th.wifi24_c ?? npu.system?.temp_wifi24_c, th.optical_c],
   };
@@ -318,7 +307,7 @@ function portSpeed(p) {
   if (p?.sub) return p.sub;
   if (!p?.up) return '空闲';
   const s = +(p.speed || 0);
-  return s >= 10000 ? '10 Gbps' : s >= 2500 ? '2.5 Gbps' : s >= 1000 ? '1 Gbps' : s > 0 ? `${s} Mbps` : p.name === 'pon' ? '10G/2.5G' : '已连接';
+  return s >= 10000 ? '10G' : s >= 2500 ? '2.5G' : s >= 1000 ? '1G' : s > 0 ? `${s}M` : p.name === 'pon' ? '10G' : '已连接';
 }
 
 function buildPorts(ctx, ov, fttr) {
@@ -338,7 +327,7 @@ function buildPorts(ctx, ov, fttr) {
   const ponUp = reg.online || (reg.tone === 'muted' && ponR.up === true), ponCap = pi.hasMode ? pi.cap : ponR.cap;
   out.push({
     ...ponR, name: 'pon', label: pi.short, up: ponUp, cap: ponCap,
-    sub: ponUp ? [ponCap?.split('/')[0], reg.code || '在线'].filter(Boolean).join(' · ') : reg.title,
+    sub: ponUp ? [ponCap?.split('/')[0], reg.code || '在线'].filter(Boolean).join('·') : reg.title,
   });
 
   if (hasFttr) {
@@ -367,7 +356,7 @@ function buildPorts(ctx, ov, fttr) {
     out.push({
       ...r, name: nm, label: `LAN${n}`, up, sfpOccupied: muted,
       cap: n === 1 && hasSfp ? '2.5G 光电复用' : r.cap || (n === 1 ? '2.5G' : '1G'),
-      sub: muted ? 'SFP 占用' : up ? portSpeed({ ...r, up }) : (n === 1 ? '2.5G 空闲' : '1G 空闲'),
+      sub: muted ? 'SFP 占用' : up ? portSpeed({ ...r, up }) : '空闲',
       speed: up ? +(r.speed || 0) : 0, ...io(r, up),
     });
   }
@@ -414,7 +403,7 @@ function openHealthAuditModal(ctx, ov, clients, verdict) {
 
   if (m.hasFt) {
     const sc = Math.round((m.ftPct / 100) * 20);
-    push('NPU 转发硬解率', sc, 20, m.ftPct >= 80 ? 'ok' : m.ftPct >= 40 ? 'warn' : 'danger', `${m.ftPct}%`, `转发硬解 ${m.ftHw}/${m.ftTot} · 硬件流 ${m.ddrF} · ZCAM ${m.zcC ? m.zcU + '/' + m.zcC : '--'}`, 'lab/hwdiag');
+    push('NPU 转发硬解率', sc, 20, m.ftPct >= 80 ? 'ok' : m.ftPct >= 40 ? 'warn' : 'danger', `${m.ftPct}%`, `转发硬解 ${m.ftHw}/${m.ftTot} · 硬件流 ${m.ddrF} · ZCAM ${m.zcC && m.zcU != null ? m.zcU + '/' + m.zcC : '--'}`, 'lab/hwdiag');
   } else if (m.l2Active) {
     push('NPU 转发硬解率', 20, 20, 'ok', 'L2 直通', `L2 硬件桥已激活 (${m.l2brPonBridges})`, 'lab/hwdiag');
   } else if (m.hwF > 0) {
@@ -466,9 +455,9 @@ function openHealthAuditModal(ctx, ov, clients, verdict) {
     push('外网连通与延迟', 13, 15, 'ok', '已联网', `${wIf || 'WAN'} 连通正常`, 'wan/multiwan');
   }
 
-  const f6 = m.ferro6 || {}, fVer = f6.version || '6.1.0';
+  const f6 = m.ferro6 || {};
   const fPure = f6.pure_rust_tx !== false;
-  push('配置安全回滚保护', fPure ? 10 : 8, 10, 'ok', '已开启', `FerroOS ${fVer} · 网络变更 90 秒失联自动恢复`, 'system/ledger');
+  push('配置安全回滚保护', fPure ? 10 : 8, 10, 'ok', '已开启', '网络变更未确认时自动恢复', 'system/ledger');
 
   const total = items.reduce((acc, it) => acc + it.score, 0);
   const [grade, gTone, ringCol] = verdict?.total > 1 && link.tone !== 'ok' ? [link.label, link.tone, 'var(--amber)'] : total >= 90 ? ['全链路极佳', 'ok', 'var(--green-dot)']
@@ -506,7 +495,7 @@ function openHealthAuditModal(ctx, ov, clients, verdict) {
     )))
   );
 
-  ctx.store.openModal('FerroOS 6.1.0 全链路健康体检', body, modalFooter(ctx, ['lab/hwdiag', '硬件引擎诊断 →', false], ['system/ledger', '配置记录 →', true]));
+  ctx.store.openModal('全链路健康体检', body, modalFooter(ctx, ['lab/hwdiag', '硬件引擎诊断 →', false], ['system/ledger', '配置记录 →', true]));
 }
 
 function openPortModal(ctx, p, ov) {
@@ -603,14 +592,14 @@ function openNodeModal(ctx, kind, ov, verdict) {
     ]));
   } else {
     const model = home.device?.model || ov?.board_id || '光猫';
-    const fVer = String(m.ferro6?.version || '6.1.0');
+    const fVer = m.ferro6?.version || '';
     title = `${model} 硬件加速概览`; links = [['lab/hwdiag', '硬件诊断 →', true], ['traffic/qos', '流控加速 →', false]];
     body = el('div', 'stack',
       modalHero(renderBrandLogoSvg({ size: 42, variant: 'core', state: 'ok' }), `FerroOS ${fVer} · ${model}`, `${home.device?.kernel || 'Linux 7.3'} · 已运行 ${home.device?.uptime_sec != null ? fmtDuration(home.device.uptime_sec) : '--'}`),
       kvDl([
         ['双核处理器', `CPU0 ${m.c0 ?? '--'}% · CPU1 ${m.c1 ?? '--'}%${m.mhz0 ? ` (${m.mhz0} MHz)` : ''}`, 1],
         ['系统可用 / 系统可见', [m.mReading, m.mLayout, m.mFixed].filter(Boolean).join(' · '), 1],
-        ['NPU 硬件转发', m.l2Rejected ? 'L2 桥降级' : m.hasFt ? `转发硬解 ${m.ftPct}% (${m.ftHw}/${m.ftTot}) · ZCAM ${m.zcC ? m.zcU + '/' + m.zcC : '--'}` : m.hwF > 0 ? `硬解 ${m.hwR.text} · ZCAM ${m.zcC ? m.zcU + '/' + m.zcC : '--'}` : m.l2Active ? `L2 硬件桥 (${m.l2brPonBridges})` : m.hwR.text, 1],
+        ['NPU 硬件转发', m.l2Rejected ? 'L2 桥降级' : m.hasFt ? `转发硬解 ${m.ftPct}% (${m.ftHw}/${m.ftTot}) · ZCAM ${m.zcC && m.zcU != null ? m.zcU + '/' + m.zcC : '--'}` : m.hwF > 0 ? `硬解 ${m.hwR.text} · ZCAM ${m.zcC && m.zcU != null ? m.zcU + '/' + m.zcC : '--'}` : m.l2Active ? `L2 硬件桥 (${m.l2brPonBridges})` : m.hwR.text, 1],
         ['无线 / 加密引擎', `${m.woe.active ? `WOE ${m.woe.stas} STA` : 'WOE 待命'} · ${m.sec.active ? `SEC ${fmtCount(m.sec.hwPackets)} 包` : m.sec.present ? 'SEC 待命' : 'SEC 未启用'}`, 1],
         ['NAT 模式', m.fullconeOn ? 'FullCone 硬件加速' : m.fullconeState === false ? '标准对称 NAT' : '未采集'],
       ]));
@@ -623,12 +612,14 @@ function openNodeModal(ctx, kind, ov, verdict) {
 function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
   const circuits = createCircuitPanel(ctx, 'overview');
   const getVerdict = () => circuits.verdict();
-  const dot = el('i', 'status-dot'), lbl = el('span', null, '待采集'), bdg = el('span', 'badge', dot, lbl);
+  const dot = el('i', 'status-dot'), lbl = el('span', null, '待采集');
+  const bdg = btn('badge', [dot, lbl], () => openHealthAuditModal(ctx, getOv(), getClients(), getVerdict()),
+    { title: '全链路体检', 'aria-label': '全链路体检', 'aria-haspopup': 'dialog' });
   let alertKey = '', lastWanSig = '', lastPonSig = '';
   const alertH = el('div', 'ov-hero-alert');
   vis(alertH, false);
 
-  // Compact inline 4-path health strip (.health-inline-strip — exact class preserved for unit test)
+  // Tunnel telemetry belongs to the IPsec branch, not both locations.
   const mkHealthPill = (titleText) => {
     const d = el('i', 'status-dot is-muted');
     const v = el('strong', 'hp-val mono', '--');
@@ -637,16 +628,15 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
   };
   const hpCnLabel = el('span', null, '探测时延');
   const hpCn = mkHealthPill(hpCnLabel);
-  const hpTun = mkHealthPill('IPsec 隧道');
   const hpOpt = mkHealthPill('光路收光');
   const hpDns = mkHealthPill('DNS 解析');
-  const healthStrip = el('div', 'health-inline-strip', hpCn.el, hpTun.el, hpOpt.el, hpDns.el);
+  const healthStrip = el('div', 'health-inline-strip', hpCn.el, hpOpt.el, hpDns.el);
 
   const makeNode = (kind, route, title, hint) => {
     const icon = el('span', 'ov-topo-badge-slot');
     const step = el('span', 'ov-topo-step');
     const name = el('b', 'ov-topo-node-title', title);
-    const node = btn('ov-topo-node ' + kind, [icon, name, step],
+    const node = btn('ov-topo-node ' + kind, [icon, el('div', 'ov-topo-node-meta', name, step)],
       () => openNodeModal(ctx, route, getOv(), getVerdict()), { title: hint });
     return { node, icon, step, name };
   };
@@ -657,26 +647,27 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
   const down = el('span', 'mono is-dn'), up = el('span', 'mono is-up');
   const rateLink = el('div', 'ov-rate-link', down, opticalLink, up);
   const coreTitle = el('b', 'ov-topo-node-title');
-  const coreNode = btn('ov-topo-node is-core', [renderBrandLogoSvg({ size: 32 }), coreTitle],
-    () => openNodeModal(ctx, 'gateway', getOv()), { title: '光猫与硬件加速详情' });
+  const coreNode = btn('ov-topo-node is-core', [
+    el('span', 'ov-topo-core-badge', renderBespokeSvg('g100s-router', { width: 36, style: { '--fo-link': 'var(--ok)' } })),
+    coreTitle,
+  ], () => openNodeModal(ctx, 'gateway', getOv()), { title: '光猫与硬件加速详情' });
   const fork = fanout();
 
-  // Stage 4: 3 Parallel Clickable Liquid-Glass Device Branch Capsules
+  // Stage 4: Compact Inline Shadcn Endpoint Pills (Wi-Fi 7 / 有线 LAN / IPsec — zero truncation)
   const mkBranch = (clsName, iconNode, titleText, onClick) => {
-    const d = el('i', 'micro-led is-emerald');
     const t = el('b', null, titleText);
     const valNum = el('b', null, '0');
     const valUnit = el('span', null, ' 台');
     const node = btn(`ov-topo-branch ${clsName}`, [
       el('span', 'topo-br-ic', iconNode),
-      el('div', 'topo-br-mid', el('div', 'topo-br-top', d, t)),
-      el('div', 'topo-br-val mono', valNum, valUnit),
+      el('span', 'topo-br-lbl', t),
+      el('span', 'topo-br-val mono', valNum, valUnit),
     ], onClick);
-    return { el: node, dot: d, title: t, valNum, valUnit };
+    return { el: node, title: t, valNum, valUnit };
   };
-  const brWifi = mkBranch('is-wifi', renderTopoNodeSvg('wifi', 16), 'Wi-Fi 7 MLO', () => openNodeModal(ctx, 'wifi', getOv()));
-  const brWired = mkBranch('is-wired', renderTopoNodeSvg('wired', 16), '有线 LAN', () => ctx.store.navigate('clients/list'));
-  const brSec = mkBranch('is-sec', renderUiIconSvg('shield', 16), 'IPsec', () => ctx.store.navigate('security/proxy'));
+  const brWifi = mkBranch('is-wifi', renderBespokeSvg('wifi7-mlo', { width: 15, style: { '--fo-accent': 'var(--accent)' } }), 'Wi-Fi 7', () => openNodeModal(ctx, 'wifi', getOv()));
+  const brWired = mkBranch('is-wired', renderTopoNodeSvg('wired', 15), '有线 LAN', () => ctx.store.navigate('clients/list'));
+  const brSec = mkBranch('is-sec', renderBespokeSvg('bttl-sec-shield', { width: 15, style: { '--fo-accent': 'var(--ok)' } }), 'IPsec', () => ctx.store.navigate('security/proxy'));
   const branchesWrap = el('div', 'ov-topo-branches', brWifi.el, brWired.el, brSec.el);
 
   const clientSummary = btn('btn btn-sm btn-ghost ov-client-summary', '在线终端 →', () => ctx.store.navigate('clients/list'));
@@ -686,7 +677,7 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
     circuits.el);
   const card = renderCard(
     el('div', 'spread ov-topo-head',
-      el('div', 'row ov-hd-left', el('h3', null, '全链路光路与网络拓扑'), bdg, clientSummary),
+      el('div', 'row ov-hd-left', el('h3', null, '光路拓扑'), bdg, clientSummary),
       el('div', 'ov-topo-head-ops', healthStrip)),
     body,
     null,
@@ -742,9 +733,6 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
 
     const tunActive = Boolean(m.sec.active || tunMs != null);
     const tunTone = m.sec.hwErrors > 0 ? 'danger' : tunActive ? 'info' : m.sec.present ? 'ok' : 'muted';
-    cls(hpTun.dot, `status-dot is-${tunTone}`);
-    txt(hpTun.val, tunMs != null ? `${tunMs.toFixed(0)} ms` : m.sec.active ? `${fmtCount(m.sec.hwPackets)} 包` : m.sec.present ? '就绪' : '待机');
-
     const rxVal = pon.rx_dbm != null && !Number.isNaN(+pon.rx_dbm) ? +pon.rx_dbm : null;
     const optTone = alarm ? diag.rxHealth.tone : diag.tone;
     cls(hpOpt.dot, 'status-dot is-' + (rxVal == null ? 'muted' : diag.rxHealth.tone));
@@ -758,17 +746,17 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
     if (lastWanSig !== link.tone) {
       lastWanSig = link.tone;
       clearEl(internet.icon);
-      internet.icon.appendChild(renderTopoBadgeSvg('globe', { size: 50, state: link.tone }));
+      internet.icon.appendChild(renderTopoBadgeSvg('globe', { size: 34, state: link.tone }));
     }
     internet.node.dataset.tone = link.tone;
     txt(internet.step, link.label);
     internet.node.title = [link.type, link.iface, link.label].filter(Boolean).join(' · ');
     const ponPowerPct = rxVal == null ? 0 : clamp((rxVal + 30) * 100 / 22);
-    const ponSig = optTone + ':' + Math.round(ponPowerPct / 5);
+    const ponSig = optTone;
     if (lastPonSig !== ponSig) {
       lastPonSig = ponSig;
       clearEl(line.icon);
-      line.icon.appendChild(renderTopoBadgeSvg('fiber', { size: 50, state: optTone, powerPct: ponPowerPct }));
+      line.icon.appendChild(renderTopoBadgeSvg('fiber', { size: 34, state: optTone, powerPct: ponPowerPct }));
     }
     line.node.dataset.tone = optTone;
     txt(line.name, pi.short);
@@ -808,19 +796,18 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
 
     const branchLive = [wf.tone === 'ok' || wf.up24 || wf.up5, lanUpCnt > 0 || lc > 0, tunActive];
     fork.paths.forEach((path, i) => path.setAttribute('opacity', branchLive[i] ? '.82' : '.22'));
-    cls(brWifi.el, `ov-topo-branch is-wifi${wf.degraded ? ' is-warn' : ''}`);
-    cls(brWifi.dot, `micro-led${wf.degraded ? ' is-warn' : wf.tone === 'ok' ? ' is-ok' : ''}`);
+    cls(brWifi.el, `ov-topo-branch is-wifi${wf.degraded ? ' is-warn' : wf.tone === 'ok' ? ' is-ok' : ''}`);
     txt(brWifi.title, wf.degraded ? wf.badge : wf.wifi7.active ? 'Wi-Fi 7' : wf.tone === 'muted' ? wf.badge : 'Wi-Fi');
     brWifi.el.title = wf.info.length ? wf.info.join(' / ') : wf.detail;
     txt(brWifi.valNum, String(wc ?? '—'));
     txt(brWifi.valUnit, ' 台');
 
-    cls(brWired.dot, `micro-led${lc > 0 || lanUpCnt > 0 ? ' is-ok' : ''}`);
+    cls(brWired.el, `ov-topo-branch is-wired${lc > 0 || lanUpCnt > 0 ? ' is-ok' : ''}`);
     brWired.el.title = lanUpCnt + ' 个网口已连接';
     txt(brWired.valNum, String(lc ?? '—'));
     txt(brWired.valUnit, ' 台');
 
-    cls(brSec.dot, `micro-led${tunTone === 'danger' ? ' is-danger' : tunTone === 'info' ? ' is-info' : tunTone === 'ok' ? ' is-ok' : ''}`);
+    cls(brSec.el, `ov-topo-branch is-sec${tunTone === 'danger' ? ' is-danger' : tunTone === 'info' ? ' is-info' : tunTone === 'ok' ? ' is-ok' : ''}`);
     brSec.el.title = m.sec.active ? '硬件加速运行中' : 'IPsec';
     if (tunMs != null) {
       txt(brSec.valNum, tunMs.toFixed(0));
@@ -843,8 +830,8 @@ function createTrafficCardCtrl(ctx, getVerdict) {
   const bdg = renderBadge('info', '实时采样');
 
   const mkKpi = (c, ic, l) => {
-    const v = el('span', 'mono', '0'), ue = el('span', 'sk-unit', 'bps'), t = el('span', 'sk-total mono', '累计 --');
-    return { v, u: ue, t, el: el('div', `speed-kpi${c ? ` ${c}` : ''}`, el('div', 'sk-head', el('span', 'sk-arrow', renderUiIconSvg(ic, 13)), l, t), el('div', 'sk-num', v, ue)) };
+    const v = el('span', 'mono', '0'), ue = el('span', 'sk-unit', 'bps');
+    return { v, u: ue, el: el('div', `speed-kpi${c ? ` ${c}` : ''}`, el('div', 'sk-head', el('span', 'sk-arrow', renderUiIconSvg(ic, 15)), l), el('div', 'sk-num', v, ue)) };
   };
   const kDl = mkKpi('', 'down', '实时下行'), kUl = mkKpi('is-up', 'up', '实时上行');
 
@@ -876,7 +863,7 @@ function createTrafficCardCtrl(ctx, getVerdict) {
     class: 'chart-box optical-well',
     tabindex: '0',
     'aria-label': '实时吞吐波形',
-    style: { minHeight: '142px', height: '148px', borderRadius: '11px', padding: '4px 6px' },
+
   }, svg, scale, gV, dDl, dUl, tip);
 
   let pts = [], cDl = [], cUl = [], idx = -1;
@@ -904,14 +891,10 @@ function createTrafficCardCtrl(ctx, getVerdict) {
     else if (e.key === 'Escape') hide();
   });
 
-  const footL = el('span', 'mono', '峰值 --');
-  const footR = el('span', 'mono', '移动鼠标悬停查看历史时刻速率');
-  const foot = el('div', 'ov-traffic-foot', footL, footR);
-
   const speedPairRow = el('div', 'flat-metrics-2 ov-speed-pair', kDl.el, kUl.el);
-  const body = el('div', 'traffic-body', speedPairRow, waveBox, foot);
+  const body = el('div', 'traffic-body', speedPairRow, waveBox);
   const card = renderCard(
-    cardHead('网络总览', bdg, ghostNav(ctx, 'traffic/history', '流量统计 →')),
+    cardHead('实时流量', bdg, ghostNav(ctx, 'traffic/history', '流量统计 →')),
     body,
     null,
     'ov-span-12 ov-traffic-card'
@@ -934,8 +917,8 @@ function createTrafficCardCtrl(ctx, getVerdict) {
     const rates = wanRates(ov);
     const shown = n => n == null ? {val: '--', unit: ''} : fmtSpeedPair(n);
     const dn = shown(rates.down), up = shown(rates.up);
-    txt(kDl.v, dn.val); txt(kDl.u, dn.unit); txt(kDl.t, `累计 ${fmtBytes(wan.rx_bytes)}`);
-    txt(kUl.v, up.val); txt(kUl.u, up.unit); txt(kUl.t, `累计 ${fmtBytes(wan.tx_bytes)}`);
+    txt(kDl.v, dn.val); txt(kDl.u, dn.unit); kDl.el.title = '累计 ' + fmtBytes(wan.rx_bytes);
+    txt(kUl.v, up.val); txt(kUl.u, up.unit); kUl.el.title = '累计 ' + fmtBytes(wan.tx_bytes);
 
     pts = s.length >= 2 ? s : [{ rx: last.rx, tx: last.tx, ts: '' }, { rx: last.rx, tx: last.tx, ts: '' }];
     let pRx = 0, pTx = 0;
@@ -948,185 +931,142 @@ function createTrafficCardCtrl(ctx, getVerdict) {
     const t1 = fmtSpeedPair(maxV), t2 = fmtSpeedPair(maxV / 2);
     txt(sTop, `${t1.val} ${t1.unit}`); txt(sMid, `${t2.val} ${t2.unit}`);
     const pkD = fmtSpeedPair(pRx), pkU = fmtSpeedPair(pTx);
-    txt(footL, `窗口峰值 ↓${pkD.val} ${pkD.unit} / ↑${pkU.val} ${pkU.unit}`);
-    const probeMs = probeRtt(wan.rtt_ms);
-    const probeText = probeMs != null ? `外网探测 ${probeMs.toFixed(1)} ms` : '悬停波形查看时刻速率';
-    if (footR.textContent !== probeText) txt(footR, probeText);
+    waveBox.title = '窗口峰值 ↓ ' + pkD.val + ' ' + pkD.unit + ' / ↑ ' + pkU.val + ' ' + pkU.unit;
     if (idx >= 0) show(Math.min(idx, pts.length - 1));
   }
 
   return { el: card, update, updateBadge };
 }
 
-/* ── Row 2 Right [6 cols]: Compact High-Density Hardware Telemetry Card (#1, #27) ── */
-
-function createSiliconCtrl(ctx, getOv, getClients, getVerdict) {
-  const bdg = renderBadge('muted', '负载 --');
-  const cpuFreq = el('span', 'mono t-micro t-muted', '--');
-  const cpuVal = el('strong', 'mono ov-key-value', '--');
-  const cpuBar0 = makeBar(0, 'auto'), cpuBar1 = makeBar(0, 'auto');
-  const cpuSub = el('div', 'mem-seg-legend mono', 'CPU0 -- · CPU1 --');
-  const cpuBlock = el('div', 'sys-mem-block ov-mem-card',
-    el('div', 'spread ov-mem-head', el('div', 'row ov-mem-title', el('b', 't-body', '双核处理器'), cpuFreq), cpuVal),
-    el('div', 'flat-metrics-2', cpuBar0.el, cpuBar1.el),
-    cpuSub);
-
-  const mSub = el('span', 'mono t-micro t-muted', '未采集'), mPct = el('strong', 'mono ov-key-value', '--');
-  const mSegAct = el('i', 'ov-seg-act');
-  const mSegBuf = el('i', 'ov-seg-buf');
-  const mSegSlab = el('i', 'ov-seg-slab');
-  const mBarWrap = el('div', 'mem-seg-bar', mSegAct, mSegBuf, mSegSlab);
-  const mLeg = h('div', { class: 'mem-seg-legend', style: { textWrap: 'balance' } });
-  const mRow = el('div', 'sys-mem-block ov-mem-card',
-    el('div', 'spread ov-mem-head', el('div', 'row ov-mem-title', el('b', 't-body', '系统内存 · 可用 / 可见'), mSub), mPct),
-    mBarWrap,
-    mLeg);
-
-  const zTxt = el('strong', 'mono t-caption', '--'), bar = makeBar(0, 'green');
-  const npuPrimary = el('span', 'mono npu-primary', '--');
-  const sub = el('span', 'mono t-micro t-muted ov-wrap', '--');
-  const fc = renderBadge('ok', 'FullCone'); vis(fc, false);
-
-  const mkEng = (title) => {
-    const d = el('i', 'status-dot is-muted'), v = el('strong', 'mono', '--'), s = el('span', 'mono', '--');
-    return {
-      dot: d, val: v, sub: s,
-      el: el('div', 'hw-engine-card', el('div', 'hw-eng-top', d, el('span', null, title)), v, s),
-    };
+// The same controllers stay mounted on both pages. SSE patches the numbers
+// and SVG arcs, never the focused button or an open dialog.
+function createSiliconCtrl(ctx, getOv, expanded = false) {
+  const pools = { bmu: 'BMU', se_hash: 'SE Hash', idm: 'IDM', ipsec: 'IPsec',
+    woe_ddr: 'WOE DDR', tcf: 'TCF', secmon: '安全监控', other: '其他硬件' };
+  const capacity = kb => kb == null ? '—' : kb < 1024 ? kb + ' KiB' : mb(kb) + ' MB';
+  const fmtCore = (load, freq) => [load == null ? '—' : load + '%', freq && freq + ' MHz'].filter(Boolean).join(' · ');
+  function details(key, m) {
+    if (key === 'cpu') return [
+      ['CPU 0', fmtCore(m.c0, m.mhz0)], ['CPU 1', fmtCore(m.c1, m.mhz1)],
+      ['调频策略', GOV_MAP[m.gov]?.[0] || m.gov || '—'],
+      ['负载 · 1 / 5 / 15 分钟', [m.cpu.load1 ?? m.npu.system?.load1, m.cpu.load5, m.cpu.load15].map(n => n ?? '—').join(' / ')],
+      ['软中断', m.sirq == null ? '—' : m.sirq + '%'], ['硬中断', m.irq == null ? '—' : m.irq + '%'],
+      ['处理器温度', m.therms[0] == null ? '—' : m.therms[0] + ' °C'],
+    ];
+    if (key === 'memory') return [
+      ['可用 / 系统可见', m.mReading],
+      ...(m.mLayout ? [['内存分配', m.mLayout]] : []),
+      ...(m.mFixed ? [['系统固定占用', m.mFixed]] : []),
+      ['活跃', capacity(m.mTot ? m.mAct : null)], ['缓存和缓冲区', capacity(m.mTot ? m.mBuf : null)],
+      ['Slab', capacity(m.mTot ? m.mSlab : null)],
+      ...Object.entries(pools).filter(([id]) => m.shares?.layout && m.pools?.[id] > 0)
+        .map(([id, title]) => [title, capacity(m.pools[id])]),
+    ];
+    return [
+      ['硬件转发', m.l2Rejected ? 'L2 桥降级' : m.hasFt ? '转发硬解 ' + m.ftPct + '% (' + m.ftHw + '/' + m.ftTot + ')' : m.l2Active ? 'L2 硬件桥' : m.hwR.text],
+      ['ZCAM', zcam(m)], ['硬件流', m.ddrF], ['活跃连接', m.ctTot],
+      ['NAT', m.fullconeState == null ? '—' : m.fullconeOn ? 'FullCone' : '标准 NAT'],
+      ['拥塞控制', m.off.tcp_cc?.toUpperCase() || '—'],
+      ['BTTL SEC', m.sec.present ? fmtCount(m.sec.hwPackets) + ' 包 · ' + m.sec.hwErrors + ' 错' : '未启用'],
+    ];
+  }
+  const zcam = m => m.zcC && m.zcU != null ? m.zcU + ' / ' + m.zcC : '未采集';
+  const tile = (key, title, colors, route, link) => {
+    const ring = createRing(title, colors);
+    const note = el('span', 'gauge-note');
+    const name = el('b', 'gauge-title', title);
+    const node = btn('gauge-button gauge-' + key, [name, ring.el, note], () => {
+      const rows = details(key, extractSys(getOv()));
+      ctx.store.openModal(title + '详情', kvDl(rows), modalFooter(ctx, [route, link, true]));
+    }, { 'aria-haspopup': 'dialog' });
+    return { el: node, update(m, percent, legend, segments) {
+      ring.update(percent, segments);
+      if (key === 'memory' && m.shares?.layout && expanded) {
+        const [used, available, reserved] = m.shares.segments;
+        const signature = [used, available, reserved].map(mb).join('/');
+        if (note.dataset.allocation !== signature) {
+          clearEl(note);
+          note.textContent = '';
+          note.dataset.allocation = signature;
+          for (const [tone, text] of [['used', '已用 ' + mb(used) + 'M'], ['available', '可用 ' + mb(available) + 'M'], ['reserved', '独占 ' + mb(reserved) + 'M']]) {
+            note.appendChild(el('span', 'allocation-' + tone, text));
+          }
+        }
+      } else {
+        note.dataset.allocation = '';
+        if (note.textContent !== legend) txt(note, legend);
+      }
+      node.setAttribute('title', details(key, m).map(([k, v]) => k + '：' + v).join('\n'));
+    } };
   };
-  const eNpu = mkEng('NPU 转发'), eWoe = mkEng('WOE Wi-Fi 7'), eSec = mkEng('BTTL SEC');
-  const engStrip = el('div', 'hw-engine-strip', eNpu.el, eWoe.el, eSec.el);
-
-  const therms = THERM_SPEC.map(([l, dec]) => {
-    const v = el('span', null, '--'), st = el('strong', 'mono', v, el('small', null, '°C'));
-    const fill = el('i', 'thermal-fill');
-    const track = el('div', 'thermal-track', fill);
-    return {
-      el: el('div', 'thermal-cell', st, el('span', null, l), track),
-      update(n) {
-        const tm = thermalMeta(n);
-        st.style.color = tm.color;
-        txt(v, tm.n != null ? tm.n.toFixed(dec) : '--');
-        const pct = tm.n != null ? Math.max(10, Math.min(100, Math.round(((tm.n - 20) / 70) * 100))) : 0;
-        fill.style.width = `${pct}%`;
-        fill.style.background = tm.n != null ? tm.color : 'var(--border)';
-      },
-    };
-  });
-
-  // Clean human-language footer shortcut bar (#27)
-  const shieldTxt = el('span', 'mono');
-  const shieldFoot = el('div', 'ferro6-shield',
-    el('div', 'ferro6-shield-id', renderUiIconSvg('shield', 13), shieldTxt),
-    el('div', 'ferro6-shield-ops',
-      btn('ferro6-link', '全链路体检', () => openHealthAuditModal(ctx, getOv(), getClients(), getVerdict())),
-      btn('ferro6-link', '配置记录 →', () => ctx.store.navigate('system/ledger'))));
-
-  const npuBlock = el('div', 'ov-mem-card ov-flow-card',
-    el('div', 'spread', el('b', 't-body', '硬件转发流表'), zTxt),
-    bar.el,
-    el('div', 'spread', el('div', 'npu-sub-col', npuPrimary, sub), fc));
-
-  const card = renderCard(
-    cardHead('系统与硬件加速', bdg, ghostNav(ctx, 'overview/resources', '系统资源 →')),
-    el('div', 'ov-machinery',
-      el('div', 'ov-resource-col',
-        el('div', 'ov-reading-pair', cpuBlock, mRow),
-        el('div', 'ov-thermals', el('b', 'ov-group-title', '硬件温度'),
-          el('div', 'thermal-strip', ...therms.map(t => t.el)))),
-      el('div', 'ov-accelerator-col', npuBlock, engStrip)),
-    shieldFoot, 'ov-span-12 ov-hardware'
-  );
+  const cpu = tile('cpu', 'CPU', ['blue'], 'system/general', '系统设置');
+  const mem = tile('memory', '可用内存', ['blue', 'mint', 'ice'], 'system/logs', '日志与进程');
+  const npu = tile('npu', '硬件转发', ['mint'], 'traffic/qos', '流控与加速');
+  const chip = (title, route, iconKey, accentVar) => {
+    const led = el('i'), value = el('span');
+    const ic = iconKey ? renderBespokeSvg(iconKey, { width: 16, className: 'engine-chip-ic', style: { '--fo-accent': accentVar } }) : null;
+    const node = btn('engine-chip', [led, ic, el('b', null, title), value], () => ctx.store.navigate(route));
+    return { el: node, update(tone, label) {
+      cls(led, 'status-dot is-' + tone); txt(value, label); node.dataset.tone = tone;
+    } };
+  };
+  const woe = chip('WOE Wi-Fi 7', 'lab/hwdiag', 'wifi7-mlo', 'var(--accent)');
+  const sec = chip('BTTL SEC', 'lab/hwdiag', 'bttl-sec-shield', 'var(--ok)');
+  const hardware = el('div', 'gauge-panel' + (expanded ? ' is-expanded' : ''),
+    el('div', 'ring-grid', cpu.el, mem.el, npu.el),
+    el('div', 'engine-row', woe.el, sec.el));
+  const installed = renderBadge('info', '');
+  const card = renderCard(cardHead(expanded ? '资源使用情况' : '系统与硬件加速', expanded ? installed : null,
+    expanded ? ghostNav(ctx, 'lab/hwdiag', '硬件诊断 →') : ghostNav(ctx, 'overview/resources', '系统资源 →')),
+    hardware, null, expanded ? 'resource-summary' : 'ov-span-12 ov-hardware');
 
   function update(ov) {
     const m = extractSys(ov);
-    setBadge(bdg, m.sirq != null && m.sirq >= 30 ? 'warn' : 'muted', `负载 ${m.cpu.load1 ?? m.npu.system?.load1 ?? '--'}${m.sirq != null ? ` · 软中断 ${m.sirq}%` : ''}`);
-    txt(cpuFreq, m.mhz0 ? `${m.mhz0} MHz` : '双核');
-    txt(cpuVal, m.cTot != null ? `${m.cTot}%` : '--');
-    cpuBar0.update(m.c0 ?? 0, 'auto');
-    cpuBar1.update(m.c1 ?? 0, 'auto');
-    clearEl(cpuSub);
-    cpuSub.appendChild(el('span', null, `CPU0 ${m.c0 != null ? `${m.c0}%` : '--'}`));
-    cpuSub.appendChild(el('span', null, `CPU1 ${m.c1 != null ? `${m.c1}%` : '--'}`));
-
-    txt(mSub, m.mReading);
-    txt(mPct, m.mTot > 0 ? `${m.mPct}%` : '--');
-    const pctOf = (kb) => (m.mTot > 0 ? Math.max(0, Math.min(100, (kb / m.mTot) * 100)).toFixed(1) : '0');
-    mSegAct.style.width = `${pctOf(m.mAct)}%`;
-    mSegBuf.style.width = `${pctOf(m.mBuf)}%`;
-    mSegSlab.style.width = `${pctOf(m.mSlab)}%`;
-    const memItems = m.mTot > 0
-      ? [`活跃 ${mb(m.mAct)}M`, m.mBuf > 0 ? `缓存 ${mb(m.mBuf)}M` : '', m.mSlab > 0 ? `Slab ${mb(m.mSlab)}M` : ''].filter(Boolean)
-      : [];
-    txt(mLeg, m.mLayout);
-    if (!m.mLayout) for (const part of memItems) mLeg.appendChild(el('span', 'mono', part));
-    vis(mLeg, m.mLayout || memItems.length);
-    mRow.setAttribute('title', [`系统可用 / 系统可见：${m.mReading}`, m.mLayout, m.mFixed, ...memItems].filter(Boolean).join(' · '));
-
-    // Honest forward-flow offload ratio (preserves 0 (未命中硬解) when ftHw===0 && hwF===0)
-    const zcW = m.zcU > 0 && m.zcC > 0 ? Math.max(1.5, Math.min(100, (m.zcU / m.zcC) * 100)) : 0;
-    if (m.l2Rejected) {
-      txt(zTxt, 'L2 桥降级'); zTxt.style.color = 'var(--amber)'; bar.update(zcW, 'amber');
-      txt(npuPrimary, `光口桥接回退 (${m.l2brUnmappedRejects || 1})`);
-      txt(sub, `CPU 软桥接${m.hwF > 0 ? ` · 硬解 ${m.hwR.text}` : ''}`);
-    } else if (m.hasFt) {
-      txt(zTxt, `ZCAM ${m.zcC ? m.zcU + '/' + m.zcC : '--'}`); zTxt.style.color = 'var(--green)'; bar.update(m.ftPct, 'green');
-      txt(npuPrimary, `转发硬解 ${m.ftPct}% (${m.ftHw}/${m.ftTot})`);
-      txt(sub, `硬件流 ${m.ddrF} · 活跃连接 ${m.ctTot}`);
-    } else if (m.hwF > 0) {
-      txt(zTxt, `ZCAM ${m.zcC ? m.zcU + '/' + m.zcC : '--'}`); zTxt.style.color = 'var(--green)'; bar.update(m.hwR.pct ?? zcW, 'green');
-      txt(npuPrimary, `硬解 ${m.hwR.text}`);
-      txt(sub, `硬件流 ${m.ddrF} · 活跃连接 ${m.ctTot}`);
-    } else if (m.l2Active) {
-      txt(zTxt, `L2 硬件桥 · ${m.l2brPonBridges}`); zTxt.style.color = 'var(--green)'; bar.update(100, 'green');
-      txt(npuPrimary, 'L2 硬件直通');
-      txt(sub, `ZCAM ${m.zcC ? m.zcU + '/' + m.zcC : '--'}`);
-    } else {
-      txt(zTxt, m.hwR.text); zTxt.style.color = m.ctTot > 0 ? 'var(--amber)' : 'var(--muted)'; bar.update(zcW, m.ctTot > 0 ? 'amber' : 'blue');
-      txt(npuPrimary, `ZCAM ${m.zcC ? m.zcU + '/' + m.zcC : '--'}`);
-      txt(sub, `活跃连接 ${m.ctTot} 条`);
-    }
-    vis(fc, m.fullconeOn);
-
-    const npuTone = m.l2Rejected ? 'warn' : (m.hasFt || m.hwF > 0 || m.l2Active) ? 'ok' : 'muted';
-    cls(eNpu.dot, `status-dot is-${npuTone}`);
-    txt(eNpu.val, m.hasFt ? `硬解 ${m.ftPct}%` : m.hwF > 0 ? `硬解 ${m.hwR.pct ?? 0}%` : m.l2Active ? 'L2 硬件桥' : '未命中');
-    txt(eNpu.sub, `硬件流 ${m.ddrF}${m.fullconeOn ? ' · FullCone' : ''}`);
-
-    const woeTone = m.woe.errors > 0 ? 'warn' : m.woe.active ? 'ok' : 'muted';
-    cls(eWoe.dot, `status-dot is-${woeTone}`);
-    txt(eWoe.val, m.woe.active ? `${m.woe.stas} STA · ${m.woe.errors} 错` : '未激活');
-    txt(eWoe.sub, m.woe.active ? '无线硬转发' : 'CPU 路径');
-    eWoe.val.style.color = m.woe.errors > 0 ? 'var(--amber)' : '';
-
-    const secTone = m.sec.hwErrors > 0 ? 'danger' : m.sec.active ? 'ok' : m.sec.present ? 'info' : 'muted';
-    cls(eSec.dot, `status-dot is-${secTone}`);
-    txt(eSec.val, m.sec.active ? `${fmtCount(m.sec.hwPackets)} 包 · ${m.sec.hwErrors} 错` : m.sec.present ? '待命' : '未启用');
-    txt(eSec.sub, m.sec.active ? '硬件加密加速' : m.sec.present ? 'BTTL SEC 就绪' : '加密隧道待机');
-    eSec.val.style.color = m.sec.hwErrors > 0 ? 'var(--red)' : '';
-
-    m.therms.forEach((v, i) => therms[i].update(v));
-
-    const f6 = m.ferro6 || {};
-    txt(shieldTxt, `FerroOS ${f6.version || '6.1.0'} · 配置变更自动回滚保护`);
+    const temp = thermalMeta(m.therms[0]);
+    cpu.update(m, m.cTot, expanded && m.cpu.load1 != null ? '平均负载 ' + m.cpu.load1
+      : temp.n == null ? '' : temp.n.toFixed(1) + ' °C');
+    const shares = m.shares;
+    installed.hidden = !shares?.layout;
+    if (shares?.layout) txt(installed, '物理内存 ' + mb(shares.total) + ' MB');
+    const memoryLabel = !shares ? '未采集' : !shares.layout ? '可用 ' + mb(m.mAv) + 'M' :
+      '可用 ' + mb(m.mAv) + 'M · 独占 ' + mb(shares.segments[2]) + 'M';
+    mem.update(m, shares?.percent ?? null, memoryLabel, shares?.segments);
+    const percent = m.ftTot > 0 ? offloadPercent(m.ftHw, m.ftTot)
+      : m.ctTot > 0 || m.hwF > 0 ? offloadPercent(m.hwF, m.ctTot) : null;
+    const state = m.l2Rejected ? 'L2 桥降级' : m.l2Active && !m.hasFt && !m.hwF ? 'L2 硬件桥'
+      : percent === 0 ? '未命中' : m.zcC && m.zcU != null ? 'ZCAM ' + zcam(m) : percent == null ? '待采集' : '';
+    npu.update(m, m.l2Rejected ? null : percent, state);
+    npu.el.dataset.warning = String(m.l2Rejected || percent === 0);
+    woe.update(m.woe.errors ? 'warn' : m.woe.active ? 'ok' : 'muted',
+      (m.woe.active ? m.woe.stas + ' 台' : '待命') + (m.woe.active || m.woe.errors ? ' · ' + m.woe.errors + ' 错' : ''));
+    sec.update(m.sec.hwErrors ? 'danger' : m.sec.active ? 'ok' : 'muted',
+      (m.sec.active ? '硬解在线' : m.sec.present ? '待命' : '未启用') + (m.sec.active || m.sec.hwErrors ? ' · ' + m.sec.hwErrors + ' 错' : ''));
+    sec.el.title = m.sec.present ? '硬解 ' + m.sec.hwPackets + ' 包' : 'BTTL SEC 未启用';
   }
   return { el: card, update };
 }
+
 
 /* ── Row 4 [12 cols]: Ultra-Slim 1x8 Mac Studio Anodized Backplane (Zero Nested Panel, Click -> Direct Modal) ── */
 
 function createPortsCtrl(ctx, getOv) {
   const bdg = renderBadge('muted', '待采集');
   const strip = el('div', 'ports-strip-1x8');
-  const card = renderCard(cardHead('物理端口', bdg, ghostNav(ctx, 'wan/interfaces', '接口与端口 →')), strip, null, 'ov-span-12 ov-ports-slim-card');
+  const usb = btn('btn btn-sm btn-ghost', 'USB 3.0', () => {
+    const p = latestByName.get('usb');
+    if (p) openPortModal(ctx, p, getOv());
+  });
+  const card = renderCard(cardHead('物理端口', bdg, el('div', 'row', usb, ghostNav(ctx, 'wan/interfaces', '接口设置 →'))), strip, null, 'ov-span-12 ov-ports-slim-card');
   let key = '', map = new Map(), latestByName = new Map();
 
   function update(ov, fttr) {
-    const list = buildPorts(ctx, ov, fttr);
-    latestByName = new Map(list.map((p) => [p.name, p]));
-    const links = list.filter(p => p.name !== 'usb');
-    const n = links.filter(p => p.up).length;
-    setBadge(bdg, n > 0 ? 'info' : 'muted', `${n}/${links.length} 网络口已连接`);
+    const all = buildPorts(ctx, ov, fttr);
+    latestByName = new Map(all.map(p => [p.name, p]));
+    const list = all.filter(p => p.name !== 'usb');
+    usb.hidden = !latestByName.has('usb');
+    usb.title = latestByName.get('usb')?.sub || '';
+    const n = list.filter(p => p.up).length;
+    setBadge(bdg, n > 0 ? 'info' : 'muted', n + '/' + list.length + ' 已连接');
 
     const nk = list.map((p) => p.name).join('|');
     if (nk !== key) {
@@ -1151,8 +1091,7 @@ function createPortsCtrl(ctx, getOv) {
       const k = p.name === 'pon' ? ' is-pon' : p.name === 'fttr0' || p.name === 'fttr' ? ' is-fttr' : p.name === 'sfp' ? ' is-sfp' : '';
       cls(r.b, `port-tile${p.up ? ' is-up' : ''}${p.running ? ' is-running' : ''}${k}`);
       cls(r.led, `status-dot${p.up ? (isOpt ? ' is-info' : ' is-ok') : p.running ? ' is-info' : ''}`);
-      if (p.name === 'usb') vis(r.led, false);
-      txt(r.nm, p.label || String(p.name).toUpperCase());
+      txt(r.nm, p.name === 'pon' ? 'PON' : p.label || String(p.name).toUpperCase());
       txt(r.sp, portSpeed(p));
       const sg = `${Boolean(p.up)}:${p.speed || 0}:${Boolean(p.running)}:${Boolean(p.present)}`;
       if (sg !== r.sig) { r.sig = sg; clearEl(r.ic); r.ic.appendChild(renderPortVisualSvg(p.name, Boolean(p.up), p.speed, { running: p.running, present: p.present })); }
@@ -1161,100 +1100,183 @@ function createPortsCtrl(ctx, getOv) {
   return { el: card, update };
 }
 
-/* ── Row 2 [12 cols]: Full-Width Ultra-Slim Horizontal Active App Mini-Tiles (Zero Progress Bars!) ── */
+/* ── Row 4 Left: Shadcn Compact Data Table for Online Clients ── */
+
+function createOnlineClientsCtrl(ctx) {
+  const bdg = renderBadge('muted', '0 台');
+  const host = el('div', 'ov-clients-host');
+  const card = renderCard(
+    cardHead('在线终端', bdg, ghostNav(ctx, 'clients/list', '终端管理 →')),
+    host,
+    null,
+    'ov-clients-card'
+  );
+  let lastSig = '';
+
+  function formatClientBadge(c) {
+    if (isMlo(c)) return { cls: 'band-pill is-mlo', text: 'MLO · 5G+2.4G' };
+    if (isWifi(c)) {
+      const std = String(c.wifi_standard || '').trim();
+      const band = String(c.band || '').trim();
+      const lbl = std && band && !std.includes(band) ? `${std} · ${band}` : (std || (band ? `Wi-Fi ${band}` : 'Wi-Fi'));
+      const tone = /2\.?4/i.test(band) ? 'is-24g' : 'is-5g';
+      return { cls: `band-pill ${tone}`, text: lbl };
+    }
+    const iface = String(c.port_label || c.interface || '').trim().toUpperCase();
+    return { cls: 'band-pill is-wired', text: /^LAN\d+$/i.test(iface) ? iface : '有线 LAN' };
+  }
+
+  function update(clients, ov) {
+    const raw = Array.isArray(clients)
+      ? clients
+      : Array.isArray(ov?.home?.clients?.list)
+        ? ov.home.clients.list
+        : [];
+    const seen = new Set();
+    const online = [];
+    for (const c of raw) {
+      if (!c || c.online === false || c.connection === 'offline') continue;
+      const key = String(c.mac || c.ip || c.hostname || '').toLowerCase();
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      const bps = pos(c.rx_bit_s ?? c.rx_bps) + pos(c.tx_bit_s ?? c.tx_bps);
+      online.push({ ...c, _bps: bps });
+    }
+    online.sort((a, b) => (b._bps - a._bps) || (isMlo(b) ? 1 : 0) - (isMlo(a) ? 1 : 0));
+    const totalCount = online.length || pos(ov?.home?.clients?.online);
+    setBadge(bdg, totalCount > 0 ? 'info' : 'muted', `${totalCount} 台`);
+
+    const top = online.slice(0, 5);
+    const sig = top.map((c) => `${c.mac || c.ip}|${friendlyClientName(c)}|${c.ip}|${c.signal_dbm ?? ''}|${Math.round(c._bps / 1000)}`).join(';');
+    if (sig === lastSig && host.firstChild) return;
+    lastSig = sig;
+    clearEl(host);
+
+    if (!top.length) {
+      host.appendChild(el('div', 'empty-box ov-compact-empty', '暂无在线终端'));
+      return;
+    }
+
+    const tbody = el('tbody', null, ...top.map((c) => {
+      const name = friendlyClientName(c) || c.ip || c.mac || '在线设备';
+      const ip = fmtCompactAddr(c.ip || c.ipv4 || c.mac);
+      const acc = formatClientBadge(c);
+      const speedTxt = c._bps > 0 ? `↓ ${fmtBitRate(pos(c.rx_bit_s ?? c.rx_bps) || c._bps)}` : '在线';
+      const sigCell = isWifi(c) && c.signal_dbm != null && Number.isFinite(+c.signal_dbm)
+        ? renderSignalBars(c.signal_dbm)
+        : el('span', 't-caption t-muted', isWired(c) ? '有线直连' : '--');
+      return h('tr', {
+        class: 'ov-client-row',
+        tabindex: '0',
+        onClick: () => ctx.store.navigate('clients/list'),
+        onKeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); ctx.store.navigate('clients/list'); } },
+      },
+        el('td', null,
+          el('div', 'ov-cli-cell',
+            renderDeviceIconSvg(name, clientAccess(c), isMlo(c), c.device_category || '', 28),
+            el('div', 'ov-min0',
+              el('div', 'ov-cli-name', name),
+              el('div', 'mono ov-cli-ip', ip)))),
+        el('td', null, el('span', acc.cls, acc.text)),
+        el('td', 'ov-cli-sig-col', sigCell),
+        el('td', 'ta-right mono ov-cli-rate', speedTxt)
+      );
+    }));
+
+    host.appendChild(el('div', 'table-wrap',
+      el('table', 'data-table ov-clients-table',
+        el('thead', null, el('tr', null,
+          el('th', null, '终端'),
+          el('th', null, '接入方式'),
+          el('th', 'ov-cli-sig-col', '信号'),
+          el('th', 'ta-right', '实时速率')
+        )),
+        tbody
+      )
+    ));
+  }
+
+  return { el: card, update };
+}
+
+/* ── Row 4 Right: Shadcn Compact Activity List for Active Apps ── */
 
 function createAppsCtrl(ctx, getClients) {
   const bdg = renderBadge('muted', '待命');
-  const grid = el('div', 'ov-apps-tile-grid');
-  const host = el('div', 'ov-apps-host', grid);
-  const card = renderCard(cardHead('活跃应用', bdg), host, null, 'ov-span-12 ov-apps-slim-card');
+  const listEl = el('div', 'ov-apps-activity-list');
+  const host = el('div', 'ov-apps-host', listEl);
+  const card = renderCard(
+    cardHead('活跃应用', bdg, ghostNav(ctx, 'traffic/apps', '应用管控 →')),
+    host,
+    null,
+    'ov-apps-card'
+  );
   let refs = new Map();
-  let slots = 0;
-  const pack = () => {
-    if (!grid.clientWidth || !refs.size) return;
-    const css = getComputedStyle(grid);
-    const width = parseFloat(css.getPropertyValue('--slot-width'));
-    const gap = parseFloat(css.columnGap) || 0;
-    if (!width) return;
-    const fit = Math.floor((grid.clientWidth + gap) / (width + gap));
-    const next = Math.max(Math.ceil(refs.size / 2), Math.min(refs.size, fit));
-    if (next !== slots) {
-      slots = next;
-      grid.style.setProperty('--slots', String(slots));
-    }
-  };
-  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(pack) : null;
-  observer?.observe(grid);
-  if (!observer && typeof window !== 'undefined') window.addEventListener?.('resize', pack);
-  const stop = () => {
-    observer?.disconnect();
-    if (!observer && typeof window !== 'undefined') window.removeEventListener?.('resize', pack);
-  };
 
-  function makeTile(a) {
+  function makeRow(a) {
     const owner = el('span', 'ov-app-owner'), extra = el('span', 'ov-app-extra');
-    const dev = el('div', 'ov-app-tile-dev', owner, extra);
-    const speed = el('span', 'ov-app-tile-speed mono');
-    const ref = { owner, extra, dev, speed };
-    ref.tile = btn('ov-app-tile', [
-      el('span', 'ov-app-tile-icon', renderOverviewAppIcon(a.name, a.catId, 30)),
-      el('div', 'ov-app-tile-mid',
-        el('div', 'ov-app-tile-top', el('div', 'ov-app-tile-name', a.name), speed), dev),
+    const dev = el('span', 'ov-app-dev-tag', owner, extra);
+    const speed = el('span', 'ov-app-rate mono');
+    const barFill = el('i');
+    const bar = el('div', 'ov-app-meter-bar', barFill);
+    const ref = { owner, extra, dev, speed, barFill };
+    ref.tile = btn('ov-app-activity-row', [
+      el('span', 'ov-app-tile-icon', renderOverviewAppIcon(a.name, a.catId, 20)),
+      el('div', 'ov-app-activity-main',
+        el('div', 'ov-app-activity-top',
+          el('div', 'ov-app-activity-title', el('span', 'ov-app-tile-name', a.name), dev),
+          speed),
+        bar),
     ], () => openAppModal(ctx, ref.app, ref.owners));
     return ref;
   }
 
   function update(ov, clients = getClients?.()) {
-    const list = getLiveApps(ov), warm = Boolean(ov?.live_apps_warming);
+    const list = getLiveApps(ov).slice(0, 5), warm = Boolean(ov?.live_apps_warming);
     setBadge(bdg, list.length ? 'ok' : warm ? 'info' : 'muted', list.length ? `实时 ${list.length}` : warm ? '采集中' : '待命');
     if (!list.length) {
       refs.clear();
-      cls(grid, 'ov-apps-tile-grid is-idle');
+      cls(listEl, 'ov-apps-activity-list is-idle');
       const label = warm ? '正在采集应用流量…' : '暂无活跃应用';
-      if (grid.textContent !== label) { clearEl(grid); grid.appendChild(el('span', 't-sub', label)); }
+      if (listEl.textContent !== label) { clearEl(listEl); listEl.appendChild(el('div', 'empty-box ov-compact-empty', label)); }
       return;
     }
     const idx = buildClientIndex(clients);
     const { lan, wan } = ov.home || {};
     const gatewayIps = new Set(['127.0.0.1', '::1', lan?.ip, lan?.ipv4, wan?.ip, wan?.ipv4]
       .map(appOwnerValue).filter(Boolean).map((ip) => ip.toLowerCase()));
-    const prevSize = refs.size;
+    const maxVal = Math.max(1, ...list.map((a) => a.liveBps || a.deltaBytes || 1));
     const next = new Map();
     for (const a of list) {
       const key = `${a.catId}:${a.appId}:${a.name}`;
-      const r = refs.get(key) || makeTile(a);
+      const r = refs.get(key) || makeRow(a);
       const owners = appDevLabel(a, idx, gatewayIps);
       const rate = a.liveBps > 0 ? fmtBitRate(a.liveBps) : a.deltaBytes > 0 ? fmtBytes(a.deltaBytes) : '活跃';
+      const pct = Math.max(8, Math.min(100, Math.round(((a.liveBps || a.deltaBytes || 0) / maxVal) * 100)));
       r.app = a;
       r.owners = owners;
       r.tile.setAttribute('title', [a.name, owners.name, owners.extra, rate].filter(Boolean).join(' · '));
-      cls(r.dev, `ov-app-tile-dev${owners.gateway ? ' is-gw' : ''}`);
+      cls(r.dev, `ov-app-dev-tag${owners.gateway ? ' is-gw' : ''}`);
       if (r.owner.textContent !== owners.name) txt(r.owner, owners.name);
       if (r.extra.textContent !== owners.extra) txt(r.extra, owners.extra);
       if (r.speed.textContent !== rate) txt(r.speed, rate);
+      r.barFill.style.width = `${pct}%`;
       next.set(key, r);
     }
 
-    // Keep the scroller, focus and visible order when live rankings fluctuate.
-    if (!refs.size) clearEl(grid);
-    cls(grid, `ov-apps-tile-grid${list.length <= 2 ? ' is-sparse' : ''}`);
-    const browsing = grid.scrollLeft > 0 || Boolean(grid.ownerDocument?.activeElement && grid.contains?.(grid.ownerDocument.activeElement));
-    const order = browsing ? [...refs.keys()].filter((k) => next.has(k)) : [];
-    for (const k of next.keys()) if (!order.includes(k)) order.push(k);
+    if (!refs.size) clearEl(listEl);
+    cls(listEl, 'ov-apps-activity-list');
+    const order = [...next.keys()];
     for (const [k, r] of refs) if (!next.has(k)) r.tile.remove();
     refs = new Map(order.map((k, i) => {
       const r = next.get(k);
-      const at = grid.children[i];
-      if (!at) grid.appendChild(r.tile);
-      else if (at !== r.tile) grid.insertBefore(r.tile, at);
+      const at = listEl.children[i];
+      if (!at) listEl.appendChild(r.tile);
+      else if (at !== r.tile) listEl.insertBefore(r.tile, at);
       return [k, r];
     }));
-    if (prevSize !== refs.size) {
-      pack();
-      if (!observer && typeof requestAnimationFrame === 'function') requestAnimationFrame(pack);
-    }
   }
-  return { el: card, update, stop };
+  return { el: card, update, stop: () => {} };
 }
 
 /* ── Sub-View: Semantic Aggregated Active Connections (#6, #1, #15) ── */
@@ -1638,107 +1660,52 @@ async function renderConnectionsSub(ctx, root) {
     ));
 }
 
-/* ── Sub-View: Compact High-Density System Resources (Zero Void, Zero Refresh, Zero Folding #7, #1, #2) ── */
+/* System resources */
 
-function renderResourcesBody(ctx, ov) {
-  const m = extractSys(ov), dev = m.home.device || {}, wf = deriveWifiStatus(ov);
-  const [gL, gT] = GOV_MAP[m.gov] || [m.gov || '自动', 'muted'], gF = m.gov ? `${gL} (${m.gov})` : '未采集';
-  const fT = +(dev.overlay_total_kb || 0), fF = +(dev.overlay_free_kb || 0), fU = Math.max(0, fT - fF);
-  const fPct = fT > 0 ? clamp((fU / fT) * 100) : 0;
-
-  let pV = null, pL = '';
-  m.therms.forEach((v, i) => { if (v != null && !Number.isNaN(+v) && (pV == null || +v > pV)) { pV = +v; pL = THERM_SPEC[i][0]; } });
-  const pm = thermalMeta(pV);
-  const kpi = (l, bt, bl, v, u, p, barT, fl, fr, col) => el('div', 'stat-tile',
-    el('div', 'spread', el('span', 'stat-label', l), renderBadge(bt, bl)),
-    h('div', { class: 'res-kpi-val mono', style: col ? { color: col } : null }, v, el('small', null, u)),
-    makeBar(p, barT).el, el('div', 'spread res-kpi-foot', el('span', 'mono', fl), el('span', 'mono', fr)));
-  const cap = (l, u, t, f, totalLabel = '总计') => {
-    const p = t > 0 ? clamp((u / t) * 100) : 0;
-    return kpi(l, t > 0 ? tonePct(p) : 'muted', t > 0 ? `可用 ${mb(f)}M` : '未采集', t > 0 ? String(p) : '--', '%', p, 'auto', t > 0 ? `已用 ${mb(u)}M` : '--', t > 0 ? `${totalLabel} ${mb(t)}M` : '--');
+function createResources(ctx, getOv) {
+  const summary = createSiliconCtrl(ctx, getOv, true);
+  const temperatures = THERM_SPEC.map(([label, precision]) => {
+    const value = el('strong');
+    return { el: el('div', 'temperature-reading', el('span', null, label), value), update(v) {
+      const tm = thermalMeta(v);
+      value.style.color = tm.n == null || tm.n >= 60 ? tm.color : '';
+      txt(value, tm.n == null ? '—' : tm.n.toFixed(precision) + '°');
+    } };
+  });
+  const thermal = renderCard(cardHead('硬件温度', null, el('span', 'temp-unit', '°C')),
+    el('div', 'temperature-line', ...temperatures.map(t => t.el)));
+  const space = (title) => {
+    const value = el('b'), name = el('span', null, title), bar = makeBar();
+    const node = el('div', 'space-meter', el('div', 'spread', name, value), bar.el);
+    return { el: node, update(used, total) {
+      const valid = total > 0 && used != null && used >= 0 && used <= total;
+      txt(value, valid ? mb(used) + ' / ' + mb(total) + ' MB' : '未采集');
+      bar.update(valid ? used * 100 / total : 0, 'auto');
+    } };
   };
-
-  const c0 = makeCorePill(0), c1 = makeCorePill(1); c0.update(m.mhz0, m.c0); c1.update(m.mhz1, m.c1);
-  const cpuCard = renderCard(cardHead('处理器、中断与系统运行', renderBadge(gT, gF), ghostNav(ctx, 'system/general', '系统设置 →')), el('div', 'res-col',
-    el('div', 'dual-core-grid ov-mb0', c0.el, c1.el),
-    instrument('cpu', '系统负载', [
-      { label: '1 分钟', value: String(m.cpu.load1 ?? m.npu.system?.load1 ?? '--') },
-      { label: '5 分钟', value: String(m.cpu.load5 ?? '--') },
-      { label: '15 分钟', value: String(m.cpu.load15 ?? '--') },
-    ]),
-    el('div', 'row',
-      renderBadge(m.sirq != null && m.sirq >= 30 ? 'warn' : 'info', `软中断 ${m.sirq != null ? `${m.sirq}%` : '--'}`),
-      renderBadge('muted', `硬中断 ${m.irq != null ? `${m.irq}%` : '--'}`),
-      renderBadge('ok', `活跃连接 ${m.ctTot}`)),
-    el('div', 'res-meta', ...[
-      ['设备型号', dev.model || ctx.board?.model || 'FerroOS', 1],
-      ['固件版本', m.ferro6?.version ? `FerroOS ${m.ferro6.version}` : (dev.fw_version || 'FerroOS 6.1.0'), 1],
-      ['内核版本', dev.kernel || '--', 1],
-      ['连续运行', dev.uptime_sec != null ? fmtDuration(dev.uptime_sec) : '--', 0],
-    ].map(([k, v, mo]) => el('div', null, el('span', null, k), el('b', mo ? 'mono' : null, v))))));
-
-  const { cached_kb, buffers_kb, slab_kb, free_kb, zram_total_kb, zram_used_kb } = m.mem;
-  const cBuf = pos(cached_kb) + pos(buffers_kb), slab = pos(slab_kb);
-  const act = Math.max(0, m.mTot - (free_kb ?? Math.max(0, m.mAv - cBuf)) - cBuf - slab);
-  const zT = pos(zram_total_kb), zU = pos(zram_used_kb || ov?.memory?.zram_used_kb);
-  const cols = [['var(--chart-down)', `活跃 ${mb(act)}M`, act], ['var(--cyan)', `缓存 ${mb(cBuf)}M`, cBuf], ['var(--violet)', `Slab ${mb(slab)}M`, slab], ['var(--border-strong)', `可用 ${mb(m.mAv)}M`, 0]];
-  const memCard = renderCard(cardHead('内存分布、闪存分区与 4 路温控'), el('div', 'res-col',
-    h('div', { class: 'res-legend', title: m.mFixed },
-      el('span', null, '系统可用 / 系统可见', el('b', 'mono', m.mReading)),
-      m.mLayout && el('span', 't-muted', m.mLayout)),
-    el('div', 'res-segbar', ...cols.slice(0, 3).map(([bg, , kb]) => h('i', { style: { background: bg, width: `${m.mTot > 0 ? Math.min(100, (kb / m.mTot) * 100).toFixed(1) : 0}%` } }))),
-    el('div', 'res-legend mono', ...cols.map(([bg, l]) => el('span', null, h('i', { class: 'res-dot', style: { background: bg } }), l))),
-    el('div', 'dual-core-grid ov-mb0',
-      el('div', 'res-pill', el('div', 'spread ov-zram-head', el('span', null, 'Overlay 读写分区'), el('b', 'mono t-caption', fT > 0 ? `${mb(fU)}/${mb(fT)} MB` : '未采集')), makeBar(fPct, 'auto').el),
-      el('div', 'res-pill', el('div', 'spread ov-zram-head', el('span', null, 'zRAM 压缩内存'), el('b', 'mono t-caption', `${mb(zU)}/${mb(zT)} MB`)), makeBar(zT > 0 ? clamp((zU / zT) * 100) : 0, 'blue').el)),
-    el('div', 'res-tgrid', ...m.therms.map((v, i) => {
-      const tm = thermalMeta(v), [l, dec] = THERM_SPEC[i];
-      return el('div', 'res-tcell', el('span', null, l), h('strong', { class: 'mono', style: { color: tm.color } }, tm.n != null ? tm.n.toFixed(dec) : '--', el('small', null, '°C')),
-        el('div', 'res-tbar', h('i', { style: { width: `${tm.n != null ? Math.min(100, Math.max(8, (tm.n / 95) * 100)) : 0}%`, background: tm.n != null ? tm.color : 'var(--border)' } })));
-    }))));
-
-  const zcP = m.zcC > 0 ? clamp((m.zcU / m.zcC) * 100) : 0;
-  const hwActive = m.hasFt || m.hwF > 0;
-  const hwPct = m.hasFt ? m.ftPct : (m.hwR.pct ?? 0);
-  const hwT = hwActive ? 'ok' : m.ctTot > 0 ? 'warn' : 'muted';
-  const hwBdgTxt = m.hasFt ? `转发硬解 ${m.ftPct}% (${m.ftHw}/${m.ftTot})` : m.hwF > 0 ? `NPU 硬解 ${hwPct}%` : m.hwR.text;
-  const list = Array.isArray((m.npu.wifi || m.home.wifi)?.bands) ? (m.npu.wifi || m.home.wifi).bands : [];
-  const cc = String(m.off.tcp_cc || ''), fc = m.fullconeState;
-  const bento = (t, r, ...ch) => el('div', 'res-bento', r ? el('div', 'spread', el('span', 'stat-label', t), r) : el('span', 'stat-label', t), ...ch);
-
-  const engCard = renderCard(cardHead('硬件加速引擎、流表队列与无线射频', renderBadge(hwT, hwBdgTxt), ghostNav(ctx, 'lab/hwdiag', '硬件诊断 →')), el('div', 'grid-3',
-    bento('NPU 硬件转发流表', renderBadge(hwT, hwActive ? `${hwPct}%` : '未命中'),
-      el('div', `res-bento-val mono${hwActive ? '' : ' is-warn'}`, hwActive ? `${m.ddrF} 流` : m.hwR.text),
-      makeBar(hwActive ? hwPct : 0, hwActive ? 'green' : 'amber').el,
-      el('div', 'stat-sub mono', m.hasFt ? `转发 ${m.ftHw}/${m.ftTot} · 活跃连接 ${m.ctTot}` : `活跃连接 ${m.ctTot} 条`)),
-    bento('片上 ZCAM 硬件表项', renderBadge('info', `${zcP}%`),
-      el('div', 'res-bento-val mono', String(m.zcU), el('small', null, `/ ${m.zcC}`)),
-      makeBar(zcP, 'blue').el,
-      el('div', 'stat-sub', '高速硬件流表槽位占用')),
-    bento('WOE Wi-Fi 7 无线硬加速', renderBadge(m.woe.errors > 0 ? 'warn' : m.woe.active ? 'ok' : 'muted', m.woe.active ? '加速中' : '待命'),
-      el('div', 'res-bento-val mono', m.woe.active ? `${m.woe.stas} 台` : '待激活'),
-      el('div', 'stat-sub mono', m.woe.active ? `无线直通转发 · ${m.woe.errors} 错误` : '当前无线流量经处理器转发')),
-    bento('BTTL SEC 硬件加解密', renderBadge(m.sec.hwErrors > 0 ? 'danger' : m.sec.active ? 'ok' : m.sec.present ? 'info' : 'muted', m.sec.active ? '运行中' : m.sec.present ? '就绪' : '未启用'),
-      el('div', 'res-bento-val mono', m.sec.active ? `${fmtCount(m.sec.hwPackets)}` : m.sec.present ? '0 包' : '待机'),
-      el('div', 'stat-sub mono', m.sec.active ? `硬件加密包数 · ${m.sec.hwErrors} 错误` : '开启 IPsec 隧道后自动调用硬件引擎')),
-    bento('NAT 类型与拥塞控制', btn('res-link', '流控 →', () => ctx.store.navigate('traffic/qos')),
-      el('div', 'row',
-        renderBadge(fc === true ? 'ok' : 'muted', fc === true ? 'FullCone 全锥形' : fc === false ? '标准 NAT' : '自动 NAT'),
-        renderBadge(cc ? 'info' : 'muted', cc ? cc.toUpperCase() : '默认拥塞算法')),
-      el('div', 'stat-sub', '游戏联机开放性与低延迟队列协同')),
-    bento('双频无线射频与 MLO', btn('res-link', '无线设置 →', () => ctx.store.navigate('wireless/radios')),
-      el('div', 'row', ...(list.length ? list.map((b, i) => renderBadge(b.ap_state && String(b.ap_state).toUpperCase() !== 'ENABLED' ? 'warn' : 'info', `${bandLabel(b, i)} CH${b.channel || '--'}·${b.width_mhz || '--'}M`)) : [renderBadge('muted', wf.badge)])),
-      el('div', 'stat-sub', `${wf.badge} · ${wf.detail}`))));
-
-  return el('div', 'stack',
-    el('div', 'grid-4 res-kpis',
-      kpi('处理器占用', gT, gL, m.cTot != null ? String(m.cTot) : '--', '%', m.cTot ?? 0, 'auto', m.mhz0 ? `${m.mhz0} MHz` : '未采集', m.sirq != null ? `软中断 ${m.sirq}%` : '--'),
-      cap('系统内存', m.mUsed, m.mTot, m.mAv, '可见'),
-      cap('闪存空间 (Overlay)', fU, fT, fF),
-      kpi('峰值温控', pm.tone, pm.label, pm.n != null ? pm.n.toFixed(1) : '--', '°C', pm.n != null ? Math.min(100, (pm.n / 95) * 100) : 0, pm.bar, pL || '待采集', '4 路传感器', pm.color)),
-    el('div', 'grid-2 dual-panel-grid res-mid', cpuCard, memCard),
-    engCard);
+  const overlay = space('闪存'), zram = space('zRAM');
+  const disk = renderCard('存储占用', el('div', 'storage-line', overlay.el, zram.el));
+  const identity = ['设备型号', '固件版本', '内核版本', '连续运行'].map(title => {
+    const value = el('strong');
+    return { value, el: el('div', 'resource-fact', el('span', null, title), value) };
+  });
+  const device = renderCard(cardHead('系统信息', null, ghostNav(ctx, 'system/general', '系统设置 →')),
+    el('div', 'resource-identity', ...identity.map(x => x.el)));
+  const body = el('div', 'stack resource-page', summary.el,
+    el('div', 'resource-pair', thermal, disk), device);
+  function update(ov) {
+    summary.update(ov);
+    const m = extractSys(ov), dev = m.home.device || {};
+    temperatures.forEach((t, i) => t.update(m.therms[i]));
+    overlay.update(dev.overlay_free_kb == null ? null : dev.overlay_total_kb - dev.overlay_free_kb, dev.overlay_total_kb);
+    zram.update(m.mem.zram_used_kb ?? ov.memory?.zram_used_kb, m.mem.zram_total_kb ?? ov.memory?.zram_total_kb);
+    const version = m.ferro6.version || dev.fw_version;
+    [dev.model || ctx.board?.model, version && 'FerroOS ' + String(version).replace(/^FerroOS\s*/i, ''), dev.kernel,
+      dev.uptime_sec == null ? null : fmtDuration(dev.uptime_sec)].forEach((v, i) => txt(identity[i].value, v || '—'));
+  }
+  return { el: body, update };
 }
+
 
 /* ── Route Subscription & Entrypoint ── */
 
@@ -1789,15 +1756,15 @@ export async function renderView(ctx, subRoute) {
   ov = ov || {};
   const errH = el('div');
   if (err && !ov.home && !ov.npu) errH.appendChild(renderAlert('warn', tab === 'resources' ? '资源采集异常' : '总览采集异常', err));
+  errH.hidden = !errH.firstChild;
   wrap.appendChild(errH);
 
   let curOv = ov;
   if (tab === 'resources') {
-    const host = el('div');
-    const paint = (s) => { clearEl(host); host.appendChild(renderResourcesBody(ctx, s)); };
-    paint(ov); wrap.appendChild(host);
-    subscribeLive(ctx, wrap, 'resources', (st, ch) => {
-      if (ch.includes('overview') && st.overview && st.overview !== curOv) { curOv = st.overview; clearEl(errH); paint(curOv); }
+    const resources = createResources(ctx, () => curOv);
+    resources.update(ov); wrap.appendChild(resources.el);
+    wrap._cleanup = subscribeLive(ctx, wrap, 'resources', (st, ch) => {
+      if (ch.includes('overview') && st.overview && st.overview !== curOv) { curOv = st.overview; errH.hidden = true; clearEl(errH); resources.update(curOv); }
     });
     return wrap;
   }
@@ -1808,18 +1775,20 @@ export async function renderView(ctx, subRoute) {
   const rSt = { loading: !cachedRadar, targets: cachedRadar || [], error: '', updatedAt: cachedRadarAt };
 
   const topo = createTopologyCtrl(ctx, () => curOv, () => cl, () => rSt);
+  const clientsCard = createOnlineClientsCtrl(ctx);
   const apps = createAppsCtrl(ctx, () => cl);
   const traffic = createTrafficCardCtrl(ctx, topo.getVerdict);
   topo.onChange(() => {
     topo.update(curOv, cl, rSt);
     traffic.updateBadge(curOv);
   });
-  const silicon = createSiliconCtrl(ctx, () => curOv, () => cl, topo.getVerdict);
+  const silicon = createSiliconCtrl(ctx, () => curOv);
   const ports = createPortsCtrl(ctx, () => curOv);
 
   const patch = (s) => {
     curOv = s;
     topo.update(s, cl, rSt);
+    clientsCard.update(cl, s);
     apps.update(s, cl);
     traffic.update(s);
     silicon.update(s);
@@ -1847,7 +1816,7 @@ export async function renderView(ctx, subRoute) {
 
   lastCl = cl;
   patch(ov);
-  wrap.appendChild(el('div', 'home-grid ov-bento', topo.el, apps.el, traffic.el, silicon.el, ports.el));
+  wrap.appendChild(el('div', 'home-grid ov-bento', topo.el, silicon.el, traffic.el, ports.el, clientsCard.el, apps.el));
 
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const onOpenAudit = () => { if (alive()) openHealthAuditModal(ctx, curOv, cl, topo.getVerdict()); };
@@ -1866,7 +1835,7 @@ export async function renderView(ctx, subRoute) {
         ctx.api.get('/api/clients/list').then((r) => {
           if (!alive() || !Array.isArray(r?.clients)) return;
           cl = r.clients; ctx.store.setState({ clients: r.clients });
-          if (lastCl !== cl) { lastCl = cl; apps.update(curOv, cl); topo.update(curOv, cl, rSt); }
+          if (lastCl !== cl) { lastCl = cl; clientsCard.update(cl, curOv); apps.update(curOv, cl); topo.update(curOv, cl, rSt); }
         }).catch(() => {});
       }, 700),
       setTimeout(() => {
@@ -1878,8 +1847,8 @@ export async function renderView(ctx, subRoute) {
       staggerTimers.push(setTimeout(onOpenAudit, 40));
     }
     const unsubLive = subscribeLive(ctx, wrap, 'overview', (st, ch) => {
-      if (ch.includes('overview') && st.overview && st.overview !== curOv) { clearEl(errH); patch(st.overview); }
-      if (ch.includes('clients') && Array.isArray(st.clients) && st.clients !== lastCl) { cl = lastCl = st.clients; apps.update(curOv, cl); topo.update(curOv, cl, rSt); }
+      if (ch.includes('overview') && st.overview && st.overview !== curOv) { errH.hidden = true; clearEl(errH); patch(st.overview); }
+      if (ch.includes('clients') && Array.isArray(st.clients) && st.clients !== lastCl) { cl = lastCl = st.clients; clientsCard.update(cl, curOv); apps.update(curOv, cl); topo.update(curOv, cl, rSt); }
     });
     const prevCleanup = wrap._cleanup;
     wrap._cleanup = () => {

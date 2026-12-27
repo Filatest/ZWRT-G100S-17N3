@@ -84,20 +84,19 @@ fn port_spec_overlaps_mgmt(spec: &str) -> bool {
     false
 }
 
+pub(super) fn firewall_bundle(rendered: String, mode: u32) -> TxBundle {
+    TxBundle::new("firewall_core")
+        .with_file(TxFileChange::uci("firewall", "/etc/config/firewall", rendered, mode))
+        .with_hook(ReloadHook::Firewall)
+}
+
 fn commit_firewall_uci(
     sysroot_opt: Option<&Path>,
     live: bool,
     rendered: String,
     is_class_a: bool,
 ) -> Result<Option<TxCommitResult>, TxError> {
-    let bundle = TxBundle::new("firewall_core")
-        .with_file(TxFileChange::uci(
-            "firewall",
-            "/etc/config/firewall",
-            rendered,
-            0o644,
-        ))
-        .with_hook(ReloadHook::Firewall);
+    let bundle = firewall_bundle(rendered, 0o644);
     if is_class_a {
         commit_timed_tx(
             sysroot_opt,
@@ -314,6 +313,7 @@ pub fn handle_security_firewall_get(
     w.kv_bool("synflood_protect", defaults.map(|d| d.opt_bool("synflood_protect", true)).unwrap_or(true));
     w.kv_bool("flow_offloading", defaults.map(|d| d.opt_bool("flow_offloading", false)).unwrap_or(false));
     w.kv_bool("flow_offloading_hw", defaults.map(|d| d.opt_bool("flow_offloading_hw", false)).unwrap_or(false));
+    w.kv_bool("flow_offloading_xfrm", defaults.is_some_and(|d| d.opt_bool("flow_offloading_xfrm", false)));
     w.kv_bool("fullcone", defaults.map(parse_fullcone_enabled).unwrap_or(false));
     w.end_obj();
     w.key_arr("zones");

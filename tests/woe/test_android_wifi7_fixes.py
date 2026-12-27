@@ -439,7 +439,15 @@ int main(void)
         data = json.loads(WIFI_DEVICE_SCHEMA.read_text())
         props = data["properties"]
 
-        # Global schema keeps clean upstream OpenWrt defaults (zero WMM inversion).
+        # MU EDCA is opt-in. Never inject a global EDCA policy into all radios.
+        renderer = (WIFI_DEVICE_SCHEMA.parents[1] / "ucode/wifi/hostapd.uc").read_text()
+        gate = renderer.index("if (length(filter(he_mu_edca_ac_vars, (k) => config[k] != null)) > 0)")
+        writer = renderer.index("append_vars(config, he_mu_edca_ac_vars);")
+        self.assertLess(gate, writer)
+        self.assertEqual(renderer.count("append_vars(config, he_mu_edca_ac_vars);"), 1)
+        mesh_src = FERRO_MIGRATE_WIFI.read_text()
+        # Check the exact legacy presets including legal bounds and priority order;
+        # only a full signature match permits migration to driver defaults.
         expected_upstream = {
             "be": {"aci": 0, "aifsn": 8, "ecwmin": 9, "ecwmax": 10, "timer": 255},
             "bk": {"aci": 1, "aifsn": 15, "ecwmin": 9, "ecwmax": 10, "timer": 255},
@@ -451,13 +459,16 @@ int main(void)
                 key = f"he_mu_edca_ac_{ac}_{field}"
                 self.assertIn(key, props, f"Missing schema key {key}")
                 self.assertEqual(props[key]["type"], "number")
-                self.assertEqual(props[key]["default"], exp_val, f"{key} mismatch")
+                self.assertNotIn("default", props[key], f"global override: {key}")
+                self.assertIn(f"'{key}'", renderer[renderer.index("let he_mu_edca_ac_vars"):gate])
+                if field == "aci":
+                    self.assertIn(f"set_default(config, '{key}', {exp_val});", renderer[gate:writer])
 
             # IEEE 802.11ax §9.4.2.251 legal bounds
-            timer = props[f"he_mu_edca_ac_{ac}_timer"]["default"]
-            ecwmin = props[f"he_mu_edca_ac_{ac}_ecwmin"]["default"]
-            ecwmax = props[f"he_mu_edca_ac_{ac}_ecwmax"]["default"]
-            aifsn = props[f"he_mu_edca_ac_{ac}_aifsn"]["default"]
+            timer = exp["timer"]
+            ecwmin = exp["ecwmin"]
+            ecwmax = exp["ecwmax"]
+            aifsn = exp["aifsn"]
             self.assertGreaterEqual(timer, 1, f"{ac} timer must be >= 1 (0 disables MU-EDCA)")
             self.assertLessEqual(timer, 255)
             self.assertGreaterEqual(ecwmin, 0)
@@ -466,23 +477,27 @@ int main(void)
             self.assertTrue(aifsn == 0 or (2 <= aifsn <= 15))
 
         for field in ("aifsn", "ecwmin", "ecwmax", "timer"):
-            vals = [props[f"he_mu_edca_ac_{ac}_{field}"]["default"] for ac in ("vo", "vi", "be", "bk")]
+            vals = [expected_upstream[ac][field] for ac in ("vo", "vi", "be", "bk")]
             self.assertEqual(vals, sorted(vals), f"Global schema WMM inversion on {field}: {vals}")
 
-        # Device-scoped G100S/G100P dynamic-radio monotonic VO <= VI <= BE <= BK tuning in ferro-migrate/src/wifi.rs.
-        mesh_src = FERRO_MIGRATE_WIFI.read_text()
+        # Legacy preset belongs only in the cleanup allowlist.
         expected_g100 = {
             "vo": {"aifsn": 2, "ecwmin": 3, "ecwmax": 4, "timer": 2},
             "vi": {"aifsn": 3, "ecwmin": 4, "ecwmax": 5, "timer": 2},
             "be": {"aifsn": 3, "ecwmin": 4, "ecwmax": 7, "timer": 2},
             "bk": {"aifsn": 15, "ecwmin": 6, "ecwmax": 9, "timer": 8},
         }
+        keys = re.findall(r'"(he_mu_edca_ac_\w+)"', mesh_src.split("const MU_EDCA_KEYS:", 1)[1].split("];", 1)[0])
+        self.assertEqual(keys, [f"he_mu_edca_ac_{ac}_{field}" for ac in expected_g100
+                                for field in expected_g100[ac]])
+        presets = mesh_src.split("fn mu_edca_matches_legacy_preset(", 1)[1].split("\n}", 1)[0]
+        for policy in (expected_upstream, expected_g100):
+            signature = "/".join(str(policy[ac][field]) for ac in expected_g100
+                                 for field in expected_g100[ac]) + "/"
+            self.assertIn(f'"{signature}"', presets)
+        self.assertIn("let clean_mu = mu_edca_matches_legacy_preset(s);", mesh_src)
+        self.assertRegex(mesh_src, r'if clean_mu \{\s+for k in MU_EDCA_KEYS \{\s+changed \|= w.delete_option\(&spec, k\);')
         for ac, exp in expected_g100.items():
-            for field, exp_val in exp.items():
-                self.assertRegex(
-                    mesh_src,
-                    rf'\("he_mu_edca_ac_{ac}_{field}",\s*"{exp_val}"\)',
-                )
             self.assertGreaterEqual(exp["timer"], 1)
             self.assertLessEqual(exp["timer"], 255)
             self.assertLessEqual(exp["ecwmin"], exp["ecwmax"])
@@ -494,9 +509,9 @@ int main(void)
         ecwmax_vals = [expected_g100[ac]["ecwmax"] for ac in ("vo", "vi", "be", "bk")]
         self.assertTrue(ecwmax_vals[0] < ecwmax_vals[1] < ecwmax_vals[2] < ecwmax_vals[3])
         self.assertIn('"he_twt_responder=0"', mesh_src)
-        self.assertIn('w.set(dev, "tx_burst", "0")', mesh_src)
-        self.assertIn('w.set(dev, "vht_txop_ps", "0")', mesh_src)
-        self.assertIn('w.set(iface, "dtim_period", "1")', mesh_src)
+        self.assertNotIn('w.set(dev, "tx_burst", "0")', mesh_src)
+        self.assertNotIn('w.set(dev, "vht_txop_ps", "0")', mesh_src)
+        self.assertNotIn('w.set(iface, "dtim_period", "1")', mesh_src)
         self.assertIn('w.set(iface, "uapsd", "1")', mesh_src)
 
     def test_p2_2_modparams_zte_mru_and_driver_default_consistency(self):

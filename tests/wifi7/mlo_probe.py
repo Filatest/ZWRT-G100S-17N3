@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run the hostapd discovery gate, including its real bounded state and clock checks."""
+"""Test BSS readiness and probe discovery, including legacy steering builds."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -182,6 +182,44 @@ int main(void) {
 
 class MloProbeTest(unittest.TestCase):
     def test_discovery(self):
+        if not PATCH.exists():
+            # Current APs no longer suppress the first probe on a frequency
+            # preference. Retain the full timed harness below for older series.
+            patches = sorted(PATCH.parent.glob('*.patch'))
+            guards = [p for p in patches if p.name.startswith('807-')]
+            self.assertEqual(len(guards), 1)
+            for p in patches:
+                added = '\n'.join(line[1:] for line in p.read_text().splitlines()
+                                  if line.startswith('+') and not line.startswith('+++'))
+                self.assertNotRegex(added, r'mlo_prefer_5ghz|mlo_probe|defer_ml_probe', p.name)
+            guard = additions(guards[0].read_text(), 'src/ap/beacon.c')
+            self.assertIn('!hapd->started || !hapd->beacon_set_done', guard)
+            code = r"""
+#include <assert.h>
+#include <stdbool.h>
+struct hostapd_data { bool started, beacon_set_done; };
+static unsigned sent;
+static void respond(struct hostapd_data *hapd) {
+""" + guard + r"""
+    ++sent;
+}
+int main(void) {
+    for (unsigned state = 0; state < 4; state++) {
+        struct hostapd_data ap = {state & 1, state & 2};
+        sent = 0;
+        for (unsigned i = 0; i < 4096; i++) {
+            respond(&ap);
+            assert(sent == (state == 3 ? i + 1 : 0));
+        }
+        ap.started = ap.beacon_set_done = true;
+        sent = 0;
+        respond(&ap); respond(&ap);
+        assert(sent == 2);
+    }
+}
+"""
+            self.compile_probe(code)
+            return
         patch = PATCH.read_text()
         state = additions(patch, 'src/ap/hostapd.h').split('struct mlo_probe_state mlo_probe;')[0]
         beacon = additions(patch, 'src/ap/beacon.c')
@@ -193,6 +231,9 @@ class MloProbeTest(unittest.TestCase):
         code = PRELUDE + state + FIXTURE + helpers + '''
 static void respond(struct hostapd_data *hapd, struct ieee80211_mgmt *mgmt, int ssi_signal) {
 ''' + gate + 'sent=true;\n}\n' + MAIN
+        self.compile_probe(code)
+
+    def compile_probe(self, code):
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run(['cc', '-std=c11', '-DCONFIG_IEEE80211BE',
                             '-Wall', '-Wextra', '-Werror', '-x', 'c',

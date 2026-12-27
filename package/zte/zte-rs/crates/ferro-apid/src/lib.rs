@@ -1536,6 +1536,20 @@ mod tests {
         assert!(apps.contains("\"app_id\":\"5002\""));
         assert!(apps.contains("\"heavy_software_dpi_enabled\":false"));
 
+        // XFRM is a software fast path, not proof of end-to-end hardware bypass.
+        let npu_path = "/api/traffic/npu";
+        let before = get_authed(&sock, npu_path, &cookie);
+        assert!(before.contains(r#""flow_offloading_xfrm":false"#));
+        assert!(before.contains(r#""zcam_used":42"#));
+        let update = r#"{"flow_offloading_xfrm":true}"#;
+        let save = post_authed(&sock, npu_path, &cookie, &csrf, update);
+        assert!(save.starts_with("HTTP/1.1 200 OK"));
+        assert!(save.contains(r#""confirm_required":true"#));
+        assert!(get_authed(&sock, npu_path, &cookie).contains(r#""flow_offloading_xfrm":true"#));
+        let tx_id = extract_json_string(save.split_once("\r\n\r\n").unwrap().1, "tx_id").unwrap();
+        crate::infra::tx::rollback_tx(Some(&sysroot), Some(&tx_id), None).unwrap();
+        assert!(get_authed(&sock, npu_path, &cookie).contains(r#""flow_offloading_xfrm":false"#));
+
         // Security: IPsec INV-03 separation + WireGuard private_key redaction + SSH fingerprint
         let ipsec = get_authed(&sock, "/api/security/ipsec", &cookie);
         assert!(ipsec.contains("\"sec_crypto_offload\":\"Supported\""));
@@ -1570,6 +1584,7 @@ mod tests {
             "/api/wan/tunnels",
             "/api/clients/policy",
             "/api/clients/groups",
+            "/api/traffic/npu",
             "/api/traffic/qos",
             "/api/traffic/lowlat",
             "/api/wireless/ssids",

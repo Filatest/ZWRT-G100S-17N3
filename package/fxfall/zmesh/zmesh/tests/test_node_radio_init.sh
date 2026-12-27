@@ -49,3 +49,18 @@ c_global_band_5g_disabled='1'
 [ "$(node_radio_cfg_json)" = '{"al_mac": "*", "band": "5g", "disabled": true}' ] ||
 	{ echo "FAIL: band off for all: $(node_radio_cfg_json)"; exit 1; }
 echo "test_node_radio_init: OK"
+
+# Pin-only settings must survive the UCI-to-JSON step without admitting
+# malformed MACs or interpolating arbitrary band values.
+SECTIONS="c1 c2 c3"
+c_c1_mac='02:00:00:00:00:01'
+c_c1_pinned_node='02:00:00:00:00:02'
+c_c1_pinned_band='5g'
+c_c2_mac='02:00:00:00:00:03'
+c_c2_pinned_band='2g'
+c_c3_mac='02:00:00:00:00:04'
+c_c3_pinned_node='bad"node'
+want='{"mac": "02:00:00:00:00:01", "node": "02:00:00:00:00:02", "band": "5g"}'
+want="$want, "'{"mac": "02:00:00:00:00:03", "node": "", "band": "2g"}'
+[ "$(client_pins_json)" = "$want" ] || { echo "FAIL: client pins"; exit 1; }
+echo "client_pins_json: OK"

@@ -187,7 +187,7 @@ struct zmesh_mod_host_api {
 
 	/*
 	 * v3: daemon state for modules that keep their own config and state
-	 * files. run_dir: zmeshd runtime directory (mode 0700). conf_gen:
+	 * files. run_dir: traversable runtime directory (private files 0600). conf_gen:
 	 * bumped on every config reload (SIGHUP).
 	 */
 	const char    *run_dir;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // FerroOS 4.0 Core Reactive Store (zero external dependencies, SSR/Node-test safe).
 
+import { isTxPending } from './api.js';
+
 function readPref(key, fallback) {
   try {
     if (typeof localStorage !== 'undefined') {
@@ -18,7 +20,7 @@ function writePref(key, val) {
 }
 
 const ROOT_ATTR_KEYS = ['theme', 'density', 'viewMode', 'modal', 'drawer', 'cmdkOpen', 'mobileNavOpen'];
-const THEME_COLORS = { dark: '#05070E', light: '#EAF0FA' };
+const THEME_COLORS = { dark: '#09090B', light: '#FAFAFA' };
 
 function isDesktopViewport() {
   return typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 820;
@@ -52,7 +54,7 @@ export function createStore(initial = {}) {
     replayFrame: null,
     blackboxFrames: [],
     route: { domain: 'overview', subRoute: 'overview', hash: '#overview' },
-    theme: readPref('ferro_theme', 'dark') === 'light' ? 'light' : 'dark',
+    theme: readPref('ferro_theme', 'light') === 'light' ? 'light' : 'dark',
     density: readPref('ferro_density', 'standard') === 'compact' ? 'compact' : 'standard',
     sidebarCollapsed: readPref('ferro_sidebar', '0') === '1',
     mobileNavOpen: false,
@@ -64,6 +66,7 @@ export function createStore(initial = {}) {
     overview: null,
     clients: null,
     txStatus: null,
+    networkAlerts: [],
     recentEvents: [],
     drawer: { open: false, title: '', subtitle: '', wide: false, variant: 'drawer', content: null, onClose: null },
     modal: { open: false, title: '', content: null, footer: null },
@@ -96,13 +99,25 @@ export function createStore(initial = {}) {
   function setState(patch) {
     const next = typeof patch === 'function' ? patch(state) : patch;
     if (!next || typeof next !== 'object') return state;
-    const keys = Object.keys(next);
-    state = { ...state, ...next };
+    const merged = { ...next };
+    if (Object.hasOwn(merged, 'overview') && Array.isArray(merged.overview?.network_alerts) && !Object.hasOwn(merged, 'networkAlerts')) {
+      merged.networkAlerts = merged.overview.network_alerts;
+    }
+    const keys = Object.keys(merged);
+    state = { ...state, ...merged };
     if (keys.some((k) => ROOT_ATTR_KEYS.includes(k))) {
       applyRootAttrs(state);
     }
     emit(keys);
     return state;
+  }
+
+  function setNetworkAlerts(alerts) {
+    const list = Array.isArray(alerts) ? alerts.filter((a) => a && typeof a === 'object' && a.id) : [];
+    const sig = (arr) => arr.map((a) => `${a.id}|${a.severity}|${a.state}|${a.in_packets ?? ''}|${a.out_packets ?? ''}|${a.message ?? ''}`).join('||');
+    if (sig(list) === sig(state.networkAlerts || [])) return state.networkAlerts;
+    setState({ networkAlerts: list });
+    return list;
   }
 
   function getState() {
@@ -112,6 +127,20 @@ export function createStore(initial = {}) {
   function subscribe(fn) {
     listeners.add(fn);
     return () => listeners.delete(fn);
+  }
+
+  // The shell owns confirmation and rollback. Controls only need the
+  // pending edge, not re-renders for each countdown tick.
+  const confirmationPending = () => isTxPending(state.txStatus);
+  function onConfirmationChange(fn) {
+    let previous = confirmationPending();
+    return subscribe((_, keys) => {
+      if (!keys.includes('txStatus')) return;
+      const pending = confirmationPending();
+      if (pending === previous) return;
+      previous = pending;
+      fn(pending);
+    });
   }
 
   function toast(message, tone = 'info', ttlMs = 3600) {
@@ -232,7 +261,10 @@ export function createStore(initial = {}) {
     getState,
     setState,
     subscribe,
+    confirmationPending,
+    onConfirmationChange,
     toast,
+    setNetworkAlerts,
     openDrawer,
     closeDrawer,
     openModal,

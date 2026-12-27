@@ -1055,8 +1055,13 @@ struct MockWatchOps {
     probe: ReconcileProbe,
     dataplane_result: Result<(), String>,
     initiate_result: Result<SaProbe, String>,
+    enter_bypass_result: Result<(), String>,
     dataplane_calls: usize,
     initiate_calls: Vec<bool>, // records terminate_first flag
+    enter_bypass_calls: Vec<TunnelAlertState>,
+    exit_bypass_calls: Vec<TunnelAlertState>,
+    probe_bidirectional: bool,
+    wall_sec: u64,
     transitions: Vec<(WatchState, WatchState, String)>,
 }
 
@@ -1066,8 +1071,13 @@ impl MockWatchOps {
             probe,
             dataplane_result: Ok(()),
             initiate_result: Ok(SaProbe::Established { local_v6: None }),
+            enter_bypass_result: Ok(()),
             dataplane_calls: 0,
             initiate_calls: Vec::new(),
+            enter_bypass_calls: Vec::new(),
+            exit_bypass_calls: Vec::new(),
+            probe_bidirectional: true,
+            wall_sec: 1_798_310_000,
             transitions: Vec::new(),
         }
     }
@@ -1086,6 +1096,24 @@ impl WatchOps for MockWatchOps {
     fn initiate_tunnel(&mut self, terminate_first: bool) -> Result<SaProbe, String> {
         self.initiate_calls.push(terminate_first);
         self.initiate_result.clone()
+    }
+
+    fn enter_degraded_bypass(&mut self, alert: &TunnelAlertState) -> Result<(), String> {
+        self.enter_bypass_calls.push(alert.clone());
+        self.enter_bypass_result.clone()
+    }
+
+    fn exit_degraded_bypass(&mut self, recovered: &TunnelAlertState) -> Result<(), String> {
+        self.exit_bypass_calls.push(recovered.clone());
+        Ok(())
+    }
+
+    fn probe_tunnel_bidirectional(&mut self) -> bool {
+        self.probe_bidirectional
+    }
+
+    fn wall_now_sec(&self) -> u64 {
+        self.wall_sec
     }
 
     fn log_transition(&mut self, from: WatchState, to: WatchState, reason: &str) {
@@ -1108,6 +1136,9 @@ fn group5_daemon_flap_storm_debounce_connecting_guard_and_bounded_backoff() {
         wan_v4_dev: Some("pppoe-wan".to_string()),
         sa: SaProbe::Down,
         dataplane_ok: true,
+        encap_mode: "udp",
+        in_packets: 0,
+        out_packets: 0,
     });
     ops.initiate_result = Ok(SaProbe::Connecting {
         local_v6: Some(ip_v6_a),
@@ -1146,7 +1177,8 @@ fn group5_daemon_flap_storm_debounce_connecting_guard_and_bounded_backoff() {
         "CONNECTING SA must NOT be prematurely killed on unrelated ifupdate"
     );
 
-    // 3. Handshake timeout (> 15s since t=1200 -> at t=16_200): NOW terminates & re-initiates!
+    // 3. Handshake timeout (> 15s since t=1200 -> at t=16_200): terminates & re-initiates once,
+    //    and on failure enters seamless DegradedBypass on bounded backoff!
     ops.probe.sa = SaProbe::Connecting {
         local_v6: Some(ip_v6_a),
         age_secs: 16,
@@ -1154,7 +1186,8 @@ fn group5_daemon_flap_storm_debounce_connecting_guard_and_bounded_backoff() {
     ops.initiate_result = Err("IKE timeout".to_string());
     assert!(machine.step(16_200, &mut ops));
     assert_eq!(ops.initiate_calls, vec![false, true]);
-    assert_eq!(machine.state(), WatchState::Backoff);
+    assert_eq!(machine.state(), WatchState::DegradedBypass);
+    assert_eq!(ops.enter_bypass_calls.len(), 1);
 
     // 4. Repeated IKE failures follow exact bounded 2->4->8->16->32->60->60s schedule with SINGLE log!
     let mut now = 16_200u64;
@@ -1167,17 +1200,18 @@ fn group5_daemon_flap_storm_debounce_connecting_guard_and_bounded_backoff() {
 
     for &delay in &expected_delays[1..] {
         assert!(machine.step(now, &mut ops));
-        assert_eq!(machine.state(), WatchState::Backoff);
+        assert_eq!(machine.state(), WatchState::DegradedBypass);
         assert_eq!(machine.next_deadline_ms(), Some(now + delay));
         now += delay;
     }
     assert_eq!(
         ops.transitions.len(),
         logs_before,
-        "repeated Backoff retries must emit ZERO extra transition logs"
+        "repeated DegradedBypass retries must emit ZERO extra transition logs"
     );
 
-    // 5. WAN IPv6 rotation resets backoff and immediately establishes; subsequent RA renewal does not flush nft!
+    // 5. WAN IPv6 rotation resets backoff, verifies bidirectional tunnel, exits bypass -> Established;
+    //    subsequent harmless RA renewal does not flush nft!
     ops.probe.wan_v6 = Some(ip_v6_b);
     ops.initiate_result = Ok(SaProbe::Established {
         local_v6: Some(ip_v6_b),
@@ -1187,6 +1221,7 @@ fn group5_daemon_flap_storm_debounce_connecting_guard_and_bounded_backoff() {
     now += DEBOUNCE_MS;
     assert!(machine.step(now, &mut ops));
     assert_eq!(machine.state(), WatchState::Established);
+    assert_eq!(ops.exit_bypass_calls.len(), 1);
 
     // Harmless RA renewal while Established + dataplane_ok=true -> ZERO ensure_dataplane calls!
     let dp_before = ops.dataplane_calls;
@@ -1399,6 +1434,9 @@ fn group5_dataplane_err_backs_off_when_sa_established_or_connecting_and_childles
             local_v6: Some(ip_v6),
         },
         dataplane_ok: false,
+        encap_mode: "udp",
+        in_packets: 10,
+        out_packets: 10,
     });
     ops.dataplane_result = Err("nft busy during fw4 reload".to_string());
 
@@ -1444,6 +1482,9 @@ fn group5_dataplane_err_backs_off_when_sa_established_or_connecting_and_childles
             age_secs: 2,
         },
         dataplane_ok: false,
+        encap_mode: "unknown",
+        in_packets: 0,
+        out_packets: 0,
     });
     ops_conn.dataplane_result = Err("xfrm0 busy".to_string());
     m_conn.schedule_immediate(500);
@@ -1499,6 +1540,9 @@ vps: #1, ESTABLISHED, IKEv2, aaaa_i* bbbb_r
         wan_v4_dev: Some("pppoe-wan".to_string()),
         sa: parse_sa_probe(childless_sas),
         dataplane_ok: true,
+        encap_mode: "unknown",
+        in_packets: 0,
+        out_packets: 0,
     });
     ops_child.initiate_result = Ok(SaProbe::Down);
     m_child.schedule_immediate(1_000);
@@ -1637,11 +1681,11 @@ fn group5_dot_853_ordered_after_china_bypasses_ipv6_dns_filtered_and_compact_cna
 fn group6_v603_wan_speed_defaults_ipv6_tcp_rst_dropin_repair_and_encap_option() {
     let root = TempSysroot::new("g6_wan_speed_opt");
 
-    // 1. Default MTU=1408 / MSS=1348 / encap=false (native IPv6 ESP proto 50)
+    // 1. Default MTU=1408 / MSS=1348 / encap=true (UDP 4500 prevents ISP ESP proto-50 blackhole)
     let def = IpsecGwConfig::default();
     assert_eq!(def.mtu, 1408);
     assert_eq!(def.mss, 1348);
-    assert!(!def.encap);
+    assert!(def.encap);
 
     // Managed nft ruleset emits input ESP accept (scoped to peer), MSS 1348, and IPv6 TCP reset before icmpx
     let r4: Ipv4Addr = "203.0.113.10".parse().unwrap();
@@ -1665,25 +1709,41 @@ fn group6_v603_wan_speed_defaults_ipv6_tcp_rst_dropin_repair_and_encap_option() 
         .expect("missing IPv6 icmpx rule");
     assert!(rst_pos < icmp_pos);
 
-    // 2. Managed swanctl defaults to encap=no, unique=replace, replay_window=1024; UCI `option encap '1'` toggles encap=yes
+    // 2. Managed swanctl defaults to encap=yes, unique=replace, replay_window=1024;
+    //    explicit UCI `option encap '0'` toggles encap=no and persists explicitly.
     let mut cfg = def.clone();
     cfg.server_v6 = Some("2001:db8:1::10".to_string());
     cfg.psk = "test-secret-value".to_string();
     save_config(root.path(), &cfg).unwrap();
+    assert!(
+        root.read("/etc/config/ipsec_gw").contains("option encap '1'"),
+        "save_config must explicitly persist option encap '1'"
+    );
     assert!(sync_managed_swanctl(root.path(), &cfg).unwrap());
     let sc_default = root.read("/etc/swanctl/conf.d/ferro-ipsec-gw.conf");
-    assert!(sc_default.contains("encap = no\n"), "{sc_default}");
+    assert!(sc_default.contains("encap = yes\n"), "{sc_default}");
     assert!(sc_default.contains("unique = replace\n"), "{sc_default}");
     assert!(sc_default.contains("replay_window = 1024\n"), "{sc_default}");
 
-    cfg.encap = true;
+    cfg.encap = false;
     save_config(root.path(), &cfg).unwrap();
+    assert!(
+        root.read("/etc/config/ipsec_gw").contains("option encap '0'"),
+        "save_config must explicitly persist option encap '0'"
+    );
     let reloaded = load_config(root.path()).unwrap();
-    assert!(reloaded.encap);
+    assert!(!reloaded.encap);
     assert!(sync_managed_swanctl(root.path(), &reloaded).unwrap());
     assert!(root
         .read("/etc/swanctl/conf.d/ferro-ipsec-gw.conf")
-        .contains("encap = yes\n"));
+        .contains("encap = no\n"));
+
+    // Unset encap in legacy UCI defaults safely to true (UDP 4500)
+    root.write(
+        "/etc/config/ipsec_gw",
+        "config ipsec_gw 'main'\n\toption enabled '0'\n\toption route_mode 'split'\n",
+    );
+    assert!(load_config(root.path()).unwrap().encap);
 
     // 3. apply_fw_zone adds xfrm0 + ipsec_gw_esp rule for fw4 input_wan; remove_fw_zone removes both
     root.write(
@@ -1744,6 +1804,293 @@ fn group6_v603_wan_speed_defaults_ipv6_tcp_rst_dropin_repair_and_encap_option() 
         "already-repaired drop-in must not restart dnsmasq on pass 2"
     );
     assert!(!r2.called("/etc/init.d/dnsmasq"));
+}
+
+#[test]
+fn group7_swanctl_encap_counters_blackhole_failopen_and_auto_recovery() {
+    // 1. Parse TUNNEL-in-UDP vs native TUNNEL (ESP) and CHILD_SA packet counters
+    let sas_udp = "\
+vps: #2, ESTABLISHED, IKEv2, aaaa_i* bbbb_r
+  local  'g100s' @ 240e:390:1234::1[4500]
+  remote '203.0.113.88' @ 203.0.113.88[4500]
+  xfrm0: #6, reqid 1, INSTALLED, TUNNEL-in-UDP, ESP:AES_GCM_16-128
+    in  ce2f01fd (-|0x0000002a), 19955435 bytes, 141219 packets, 0s ago
+    out c09a7e97 (-|0x0000002a), 396900879 bytes, 330873 packets, 0s ago
+";
+    let d_udp = parse_swanctl_sas_detail(sas_udp);
+    assert!(d_udp.tunnel_up);
+    assert_eq!(d_udp.encap_mode, "udp");
+    assert_eq!(d_udp.in_packets, 141_219);
+    assert_eq!(d_udp.out_packets, 330_873);
+
+    let sas_esp_bh = "\
+vps: #3, ESTABLISHED, IKEv2, cccc_i* dddd_r
+  xfrm0: #7, reqid 1, INSTALLED, TUNNEL, ESP:AES_GCM_16-128
+    in  11223344 (-|0x0000002a),      0 bytes,      0 packets
+    out 55667788 (-|0x0000002a), 204800 bytes,   2584 packets, 1s ago
+";
+    let d_esp = parse_swanctl_sas_detail(sas_esp_bh);
+    assert!(d_esp.tunnel_up);
+    assert_eq!(d_esp.encap_mode, "esp");
+    assert_eq!(d_esp.in_packets, 0);
+    assert_eq!(d_esp.out_packets, 2_584);
+
+    let d_down = parse_swanctl_sas_detail("");
+    assert!(!d_down.tunnel_up);
+    assert_eq!(d_down.encap_mode, "unknown");
+    assert_eq!(d_down.in_packets, 0);
+    assert_eq!(d_down.out_packets, 0);
+
+    // 2. Idle tunnel with 0 TX growth MUST NEVER false-trigger blackhole or fail-open!
+    let mut m_idle = WatchMachine::new();
+    let mut ops_idle = MockWatchOps::new(ReconcileProbe {
+        enabled: true,
+        ipv6_only: false,
+        wan_ready: true,
+        wan_v6: None,
+        wan_v4_dev: Some("pppoe-wan".to_string()),
+        sa: SaProbe::Established { local_v6: None },
+        dataplane_ok: true,
+        encap_mode: "esp",
+        in_packets: 0,
+        out_packets: 0,
+    });
+    let mut now = 1_000u64;
+    m_idle.schedule_immediate(now);
+    for _ in 0..10 {
+        assert!(m_idle.step(now, &mut ops_idle));
+        assert_eq!(m_idle.state(), WatchState::Established);
+        assert!(!m_idle.is_bypass_active());
+        assert!(ops_idle.initiate_calls.is_empty());
+        assert!(ops_idle.enter_bypass_calls.is_empty());
+        now = m_idle.next_deadline_ms().expect("health check scheduled");
+    }
+
+    // 3. ESP proto-50 blackhole: out_packets grows >= 15 across 2 probes while in_packets == 0
+    //    -> 1 fast SA re-negotiation -> still blackholed -> seamless DegradedBypass
+    //    -> stays bypassed while probe fails -> auto-recovers once bidirectional!
+    let mut m_bh = WatchMachine::new();
+    let mut ops_bh = MockWatchOps::new(ReconcileProbe {
+        enabled: true,
+        ipv6_only: false,
+        wan_ready: true,
+        wan_v6: None,
+        wan_v4_dev: Some("pppoe-wan".to_string()),
+        sa: SaProbe::Established { local_v6: None },
+        dataplane_ok: true,
+        encap_mode: "esp",
+        in_packets: 0,
+        out_packets: 0,
+    });
+    ops_bh.probe_bidirectional = false;
+    let mut t = 1_000u64;
+    m_bh.schedule_immediate(t);
+    assert!(m_bh.step(t, &mut ops_bh)); // baseline (0, 0)
+    assert_eq!(m_bh.state(), WatchState::Established);
+
+    // Probe 1: out grows to 10, in=0 -> strike 1 (fast confirm in 5s, no trigger yet)
+    t = m_bh.next_deadline_ms().unwrap();
+    ops_bh.probe.out_packets = 10;
+    assert!(m_bh.step(t, &mut ops_bh));
+    assert_eq!(m_bh.state(), WatchState::Established);
+    assert!(ops_bh.initiate_calls.is_empty());
+    assert_eq!(m_bh.next_deadline_ms(), Some(t + BLACKHOLE_CONFIRM_INTERVAL_MS));
+
+    // Probe 2: out grows to 25 (delta total = 25 >= 15 across 2 probes, in=0) -> 1 fast SA re-negotiation!
+    t = m_bh.next_deadline_ms().unwrap();
+    ops_bh.probe.out_packets = 25;
+    ops_bh.initiate_result = Ok(SaProbe::Established { local_v6: None });
+    assert!(m_bh.step(t, &mut ops_bh));
+    assert_eq!(ops_bh.initiate_calls, vec![true]);
+    assert_eq!(m_bh.state(), WatchState::Established);
+    assert!(ops_bh.enter_bypass_calls.is_empty());
+
+    // After fast re-negotiation: new SA still blackholed (probe 1: out=10, probe 2: out=20, in=0) -> DegradedBypass!
+    t = m_bh.next_deadline_ms().unwrap();
+    ops_bh.probe.out_packets = 10;
+    assert!(m_bh.step(t, &mut ops_bh));
+    assert_eq!(m_bh.state(), WatchState::Established);
+
+    t = m_bh.next_deadline_ms().unwrap();
+    ops_bh.probe.out_packets = 20;
+    assert!(m_bh.step(t, &mut ops_bh));
+    assert_eq!(m_bh.state(), WatchState::DegradedBypass);
+    assert!(m_bh.is_bypass_active());
+    assert_eq!(ops_bh.enter_bypass_calls.len(), 1);
+    assert_eq!(ops_bh.enter_bypass_calls[0].reason_code, "esp_blackhole");
+    assert_eq!(ops_bh.enter_bypass_calls[0].tunnel_encap, "esp");
+
+    // While probe_bidirectional == false and in_packets == 0, stays in DegradedBypass (zero flapping!)
+    t = m_bh.next_deadline_ms().unwrap();
+    assert!(m_bh.step(t, &mut ops_bh));
+    assert_eq!(m_bh.state(), WatchState::DegradedBypass);
+    assert!(ops_bh.exit_bypass_calls.is_empty());
+
+    // Tunnel recovers (UDP 4500 enabled / bidirectional traffic arrives!) -> seamless auto-restore!
+    t = m_bh.next_deadline_ms().unwrap();
+    ops_bh.wall_sec += 35;
+    ops_bh.probe.encap_mode = "udp";
+    ops_bh.probe.in_packets = 12;
+    ops_bh.probe.out_packets = 25;
+    ops_bh.probe_bidirectional = true;
+    assert!(m_bh.step(t, &mut ops_bh));
+    assert_eq!(m_bh.state(), WatchState::Established);
+    assert!(!m_bh.is_bypass_active());
+    assert_eq!(ops_bh.exit_bypass_calls.len(), 1);
+    assert_eq!(ops_bh.exit_bypass_calls[0].state, "recovered");
+    assert_eq!(ops_bh.exit_bypass_calls[0].severity, "resolved");
+
+    // 4. Policy rule withdraw/restore & DNS fail-open/restore never break saved UCI or dns.pre.json!
+    let root = TempSysroot::new("g7_failopen_ops");
+    let mut cfg = IpsecGwConfig::default();
+    cfg.cn_dns = "223.5.5.5".to_string();
+    cfg.overseas_dns = vec!["10.250.0.1".to_string(), "1.1.1.1".to_string()];
+    assert_eq!(tunnel_peer_v4(&cfg), Some(Ipv4Addr::new(10, 250, 0, 1)));
+    assert!(is_tunnel_subnet_ip("10.250.0.1", &cfg));
+    assert!(!is_tunnel_subnet_ip("223.5.5.5", &cfg));
+
+    root.write(
+        "/etc/config/dhcp",
+        "config dnsmasq\n\toption local '/lan/'\n\toption domain 'lan'\n",
+    );
+    let r = MockCmdRunner::new();
+    apply_dhcp_dns_state(root.path(), &cfg, &r).unwrap();
+    let dhcp_tunnel = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(dhcp_tunnel.get("@dnsmasq[0]", "noresolv"), Some("1"));
+    assert_eq!(
+        dhcp_tunnel.get_list("@dnsmasq[0]", "server"),
+        vec!["10.250.0.1", "1.1.1.1"]
+    );
+    assert!(root.exists("/etc/ipsec-gw/dns.pre.json"));
+
+    // Fail-open DNS: drops tunnel IP 10.250.0.1 & confdir, sets noresolv=0 + cn_dns, preserves dns.pre.json!
+    assert!(apply_failopen_dns_state(root.path(), &cfg, &r).unwrap());
+    let dhcp_fo = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(dhcp_fo.get("@dnsmasq[0]", "noresolv"), Some("0"));
+    assert_eq!(dhcp_fo.get("@dnsmasq[0]", "confdir"), None);
+    assert_eq!(dhcp_fo.get_list("@dnsmasq[0]", "server"), vec!["223.5.5.5"]);
+    assert!(root.exists("/etc/ipsec-gw/dns.pre.json"));
+
+    // Idempotent second call -> false
+    assert!(!apply_failopen_dns_state(root.path(), &cfg, &r).unwrap());
+
+    // Auto-restore DNS -> restores normal tunnel DNS cleanly without losing original pre-state!
+    apply_dhcp_dns_state(root.path(), &cfg, &r).unwrap();
+    let dhcp_restored = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(dhcp_restored.get("@dnsmasq[0]", "noresolv"), Some("1"));
+    assert_eq!(
+        dhcp_restored.get("@dnsmasq[0]", "confdir"),
+        Some(DNSMASQ_CONFDIR)
+    );
+    assert_eq!(
+        dhcp_restored.get_list("@dnsmasq[0]", "server"),
+        vec!["10.250.0.1", "1.1.1.1"]
+    );
+
+    // Full teardown (`restore_dhcp_dns_state`) still restores exact original pre-IPsec dhcp!
+    restore_dhcp_dns_state(root.path(), &cfg, &r).unwrap();
+    let dhcp_orig = UciPackage::load(root.path(), "dhcp").unwrap();
+    assert_eq!(dhcp_orig.get("@dnsmasq[0]", "noresolv"), None);
+    assert_eq!(dhcp_orig.get_list("@dnsmasq[0]", "server"), Vec::<&str>::new());
+
+    // Withdraw & restore bypass policy rules target ONLY pref 1000 fwmark rules
+    let r_pol = MockCmdRunner::new();
+    withdraw_bypass_policy_rules(&cfg, &r_pol);
+    assert!(r_pol.called("ip rule del pref 1000 fwmark 0x42/0xff lookup 42"));
+    assert!(r_pol.called("ip -6 rule del pref 1000 fwmark 0x42/0xff lookup 42"));
+    restore_bypass_policy_rules(&cfg, &r_pol).unwrap();
+    assert!(r_pol.called("ip rule add pref 1000 fwmark 0x42/0xff lookup 42"));
+    assert!(r_pol.called("ip -6 rule add pref 1000 fwmark 0x42/0xff lookup 42"));
+
+    // Alert file persistence (0644) & status_json_with contract fields
+    root.write("/etc/ipsec-gw/enabled", "");
+    let alert = TunnelAlertState::degraded_blackhole(1_798_310_000, "esp", 0, 2_584);
+    save_tunnel_alert(root.path(), &alert).unwrap();
+    let loaded = load_tunnel_alert(root.path()).expect("tunnel-alert.json loaded");
+    assert_eq!(loaded.id, "ipsec-blackhole-1798310000");
+    assert!(loaded.is_blackhole());
+    let st_runner = MockCmdRunner::new();
+    st_runner.set_output(
+        "swanctl --list-sas",
+        CmdOutput {
+            code: 0,
+            stdout: sas_esp_bh.to_string(),
+            stderr: String::new(),
+        },
+    );
+    let st = status_json_with(root.path(), &st_runner).unwrap();
+    assert_eq!(st.get_bool("encap"), Some(true));
+    assert_eq!(st.get_str("tunnel_encap_mode"), Some("esp"));
+    assert_eq!(st.get_u64("sa_in_packets"), Some(0));
+    assert_eq!(st.get_u64("sa_out_packets"), Some(2_584));
+    assert_eq!(st.get_bool("dataplane_blackhole"), Some(true));
+    // 5. Regression tests for QA review fixes:
+    //    (a) Transient enter_degraded_bypass Err keeps bypass_active=false in Backoff and retries until Ok.
+    //    (b) WAN/PPPoE bounce during DegradedBypass reconciles ensure_dataplane (xfrm0/table42) before probing.
+    //    (c) setup_routes_with_policy(..., false) installs table 42 & pref 500 WITHOUT pref 1000 fwmark hijack.
+    let mut m_err = WatchMachine::new();
+    let mut ops_err = MockWatchOps::new(ReconcileProbe {
+        enabled: true,
+        ipv6_only: false,
+        wan_ready: true,
+        wan_v6: None,
+        wan_v4_dev: Some("pppoe-wan".to_string()),
+        sa: SaProbe::Established { local_v6: None },
+        dataplane_ok: true,
+        encap_mode: "esp",
+        in_packets: 0,
+        out_packets: 0,
+    });
+    ops_err.probe_bidirectional = false;
+    ops_err.enter_bypass_result = Err("lock busy".to_string());
+    let mut te = 1_000u64;
+    m_err.schedule_immediate(te);
+    assert!(m_err.step(te, &mut ops_err)); // baseline (0,0)
+    // Trigger 2 probes -> 1 fast reneg
+    te = m_err.next_deadline_ms().unwrap();
+    ops_err.probe.out_packets = 10;
+    assert!(m_err.step(te, &mut ops_err));
+    te = m_err.next_deadline_ms().unwrap();
+    ops_err.probe.out_packets = 20;
+    ops_err.initiate_result = Ok(SaProbe::Down);
+    // enter_degraded_bypass returns Err("lock busy"): MUST NOT flip bypass_active=true!
+    assert!(m_err.step(te, &mut ops_err));
+    assert_eq!(m_err.state(), WatchState::Backoff);
+    assert!(!m_err.is_bypass_active());
+    assert_eq!(ops_err.enter_bypass_calls.len(), 1);
+
+    // Retry on next backoff tick with enter_bypass_result = Ok(()) -> now enters DegradedBypass cleanly!
+    ops_err.enter_bypass_result = Ok(());
+    te = m_err.next_deadline_ms().unwrap();
+    assert!(m_err.step(te, &mut ops_err));
+    assert_eq!(m_err.state(), WatchState::DegradedBypass);
+    assert!(m_err.is_bypass_active());
+    assert_eq!(ops_err.enter_bypass_calls.len(), 2);
+
+    // Simulate WAN/PPPoE bounce during DegradedBypass (dataplane_ok=false & wan_v4_dev changed):
+    // MUST call ensure_dataplane() to rebuild xfrm0/table42 even while bypassed!
+    let dp_before = ops_err.dataplane_calls;
+    ops_err.probe.dataplane_ok = false;
+    ops_err.probe.wan_v4_dev = Some("pppoe-wan2".to_string());
+    ops_err.probe.sa = SaProbe::Established { local_v6: None };
+    te = m_err.next_deadline_ms().unwrap();
+    assert!(m_err.step(te, &mut ops_err));
+    assert!(
+        ops_err.dataplane_calls > dp_before,
+        "WAN/PPPoE bounce during bypass must call ensure_dataplane to keep xfrm0/table42 alive"
+    );
+    assert_eq!(m_err.state(), WatchState::DegradedBypass);
+
+    // Verify setup_routes_with_policy(..., false) installs table 42 + pref 500 without pref 1000 fwmark rule
+    let r_bypass_routes = MockCmdRunner::new();
+    let rem4: Ipv4Addr = "203.0.113.88".parse().unwrap();
+    setup_routes_with_policy(root.path(), &cfg, &[rem4], &[], &r_bypass_routes, false).unwrap();
+    assert!(r_bypass_routes.called("ip route replace default dev xfrm0 table 42"));
+    assert!(r_bypass_routes.called("ip rule add pref 500 to 203.0.113.88/32 lookup main"));
+    assert!(!r_bypass_routes.called("rule add pref 1000 fwmark"));
+
+    assert_eq!(st.get_bool("failover_active"), Some(true));
+    assert!(st.get_str("failover_reason").is_some_and(|s| !s.is_empty()));
 }
 
 

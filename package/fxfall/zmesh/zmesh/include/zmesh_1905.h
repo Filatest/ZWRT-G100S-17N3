@@ -560,6 +560,11 @@ zmesh_err_t zmesh_ext_verify_cmdu(const uint8_t *cmdu_buf, size_t cmdu_len,
 /* IEEE 1905.1 / Multi-AP query builders, ACK, and radio TLV extractors */
 zmesh_err_t zmesh_1905_build_topo_query(uint8_t *buf, size_t cap, size_t *out_len,
 					uint16_t mid);
+zmesh_err_t zmesh_1905_append_zte_dev_iden_ext(uint8_t *cmdu_buf, size_t cap,
+					       size_t *len_inout,
+					       const uint8_t al_mac[6],
+					       const char *model,
+					       const char *market_sign);
 zmesh_err_t zmesh_1905_build_ap_cap_query(uint8_t *buf, size_t cap, size_t *out_len,
 					  uint16_t mid);
 zmesh_err_t zmesh_1905_build_chan_pref_query(uint8_t *buf, size_t cap, size_t *out_len,

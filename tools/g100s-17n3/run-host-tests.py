@@ -59,6 +59,8 @@ def main():
     run(*py, 'tools/g100s-17n3/verify-ferro40-gates.py', '--require-dist')
     for path in ('pon/verify.py', 'dataplane/replay.py'):
         run(*py, 'tests/' + path)
+    # Parser/evaluator only: no remote runners, packets or live optical link.
+    run(*py, 'tests/dataplane/verify_751_transport_matrix.py', '--self-test')
     uci = shutil.which('uci')
     if not uci:
         uci = next((str(p) for p in ROOT.glob('staging_dir/host*/bin/uci')
@@ -67,6 +69,8 @@ def main():
         run(*py, 'tests/wifi7/mlo.py', '--uci', uci)
     else:
         print('SKIP tests/wifi7/mlo.py: no offline host UCI; run --build-uci in CI')
+        # mlo.py normally chains this Rust-backed suite. It needs no host UCI.
+        run(*py, 'tests/wifi7/defaults.py')
     run('node', '--test', 'tests/ferroos/test_ferro_web.mjs')
     for path in ('home/test_zte_home.js', 'accel/test_home_apps.js', 'accel/pon_runtime.js',
                  'accel/test_view.js', 'pon/pages.cjs', 'pon/olt_ui.cjs',

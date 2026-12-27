@@ -391,6 +391,11 @@ int main(void)
 {
     check_mlo_data_rate();
     init(1);
+    assert(!zte_mlo_fl);
+    frame(true,0,5); check(5,false,false);
+    assert(!hi->mlo_fl && !lo->mlo_fl);
+    zte_mlo_fl=true;
+    init(1);
     for (int action=0;action<=3;action++) {
         frame(false,1,7);
         ((struct ieee80211_hdr *)packet.data)->frame_control=0xd0;

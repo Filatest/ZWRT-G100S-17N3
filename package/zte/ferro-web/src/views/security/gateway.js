@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.0 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
+// FerroOS 6.1.1 Global Proxy Workbench, Captive Portal, PPPoE Server & Shared Security Helpers
 
 import {
   h, copyText, clearEl, renderButton as mkBtn, renderModalActions as mkFoot,
@@ -7,7 +7,9 @@ import {
   fmtBytes, fmtDuration, renderAlert, renderBadge, renderCard, renderDataTable,
   renderStatTile, renderTabs,
 } from '../../lib/ui-kit.js';
+import { isTxPending } from '../../lib/api.js';
 import { openMihomoUpload } from '../../lib/mihomo-upload.js';
+import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
 
 export const LONG_OPTS = { timeoutMs: 60000 };
 export const INSTALL_OPTS = { timeoutMs: 180000 };
@@ -216,6 +218,13 @@ function openIpsecGwModal(ctx, gw, reload) {
   const cnDns = mIn(gw.cn_dns || '', '223.5.5.5', rp);
   const osDns = mIn(gw.overseas_dns || '', '8.8.8.8', rp);
   const modeS = mkSelect([{ value: 'split', label: '国内直连 / 海外分流' }, { value: 'global', label: '全局隧道转发' }], gw.route_mode === 'global' ? 'global' : 'split', { disabled: rp });
+  const encapSw = mkSwitch(
+    h('span', { class: 'bespoke-title-row' }, renderBespokeSvg('ipsec-udp4500', { width: 18, style: { '--fo-accent': 'var(--accent)' } }), 'UDP 4500 封装 (encap)'),
+    '防止运营商丢弃原生 ESP 协议 50',
+    gw.encap !== false,
+    null,
+    rp
+  );
   const psk = mkSecret({ label: '预共享密钥 (IKEv2 PSK)', placeholder: gw.has_psk ? '已配置（留空不变）' : '输入 PSK', hasSaved: Boolean(gw.has_psk), savedText: '已配置', clearText: '清空 PSK', disabled: rp });
 
   const saveB = sBtn('保存配置', 'btn-primary', async () => {
@@ -226,7 +235,7 @@ function openIpsecGwModal(ctx, gw, reload) {
     if (l6 && !validCidrItem(l6)) return warn(ctx, '隧道 IPv6 须为有效 CIDR', lv6);
     if ([a4, a6, li, ri, pv].some((v) => /["\\\r\n]/.test(v))) return warn(ctx, '地址、ID 与 PSK 不可含引号/反斜杠/换行');
     if (cnDns.value.trim() && !validIpv4(cnDns.value.trim())) return warn(ctx, '国内 DNS 须为有效 IPv4', cnDns);
-    const p = { action: 'save', remote_v4: a4, remote_v6: a6, local_id: li, remote_id: ri, local_v4: l4, local_v6: l6, auth_mode: 'psk', route_mode: modeS.value, cn_dns: cnDns.value.trim(), overseas_dns: osDns.value.trim() };
+    const p = { action: 'save', remote_v4: a4, remote_v6: a6, local_id: li, remote_id: ri, local_v4: l4, local_v6: l6, auth_mode: 'psk', route_mode: modeS.value, encap: encapSw.chk.checked, cn_dns: cnDns.value.trim(), overseas_dns: osDns.value.trim() };
     if (psk.clearChk.checked) p.clear_psk = true; else if (pv) p.psk = pv;
     await postAct(ctx, `${SEC_API}ipsec-gw`, p, `节点配置已保存${gw.enabled ? '（修改服务器或密钥请重连生效）' : ''}`, async () => { ctx.store.closeModal(); await reload(); }, saveB);
   }, rp);
@@ -235,6 +244,7 @@ function openIpsecGwModal(ctx, gw, reload) {
     gw.custom_swanctl ? renderAlert('info', '保留自定义连接配置', '仅更新通用分流参数，不覆盖自定义配置文件。') : null,
     fgrid(mkField('远端 IPv4 / 域名', rv4), mkField('远端 IPv6', rv6), mkField('本地标识', lid), mkField('远端标识', rid), mkField('隧道内网 IPv4 (CIDR)', lv4), mkField('隧道内网 IPv6 (CIDR)', lv6)),
     mkField('出站分流模式', modeS, null, 'IKEv2 认证 · 硬件 AES-GCM 加密卸载'),
+    encapSw.row,
     psk.wrap,
     fgrid(mkField('国内直连 DNS', cnDns, null, '默认 223.5.5.5'), mkField('隧道解析 DNS', osDns, null, '默认 8.8.8.8'))
   ), mkFoot(ctx, saveB));
@@ -253,8 +263,16 @@ function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null) {
   const rf = [Boolean(gw.geoip_v4_ok), Boolean(gw.geoip_v6_ok), Boolean(gw.cn_domains_ok)];
   const ready = rf.filter(Boolean).length;
   const rSz = Number(gw.geoip_v4_bytes || gw.geoip_v4_size || 0) + Number(gw.geoip_v6_bytes || gw.geoip_v6_size || 0) + Number(gw.cn_domains_bytes || gw.cn_domains_size || 0);
-  const tone = !inst ? 'warn' : up ? 'ok' : en ? 'warn' : 'muted';
-  const lbl = !inst ? '未安装' : hwActive ? '已连接 · 硬件加密' : up ? '已连接' : en ? '等待建连' : '未开启';
+  const encapOn = gw.encap !== false;
+  const encapMode = String(gw.tunnel_encap_mode || 'unknown').toLowerCase();
+  const hasSaPkts = gw.sa_in_packets != null || gw.sa_out_packets != null;
+  const saIn = Number(gw.sa_in_packets || 0);
+  const saOut = Number(gw.sa_out_packets || 0);
+  const blackhole = Boolean(gw.dataplane_blackhole);
+  const failover = Boolean(gw.failover_active);
+  const failoverReason = String(gw.failover_reason || '').trim();
+  const tone = !inst ? 'warn' : (blackhole || failover) ? 'danger' : up ? 'ok' : en ? 'warn' : 'muted';
+  const lbl = !inst ? '未安装' : blackhole ? '数据面黑洞 · 已旁路' : failover ? '故障降级 · 已旁路' : hwActive ? '已连接 · 硬件加密' : up ? '已连接' : en ? '等待建连' : '未开启';
   const wrap = (fn) => (track ? track(fn) : fn());
 
   const runAct = (action, text, trig, onFail) => {
@@ -310,15 +328,90 @@ function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null) {
     ? h('button', { type: 'button', class: 'sec-ep-pill', title: `点击复制 ${val}`, onClick: () => copyText(ctx, val, `已复制 ${val}`) }, `${prefix}${val}`)
     : h('span', { class: 'sec-ep-pill t-muted' }, `${prefix}${emptyTxt}`));
 
+  const encapBadge = encapMode === 'udp'
+    ? renderBadge('ok', 'TUNNEL-in-UDP', true)
+    : encapMode === 'esp'
+      ? renderBadge(blackhole ? 'danger' : 'warn', 'TUNNEL (ESP)', true)
+      : renderBadge('muted', encapOn ? 'UDP 4500 封装' : '原生 ESP');
+
+  const saPktBadge = hasSaPkts
+    ? renderBadge(blackhole || (saOut > 0 && saIn === 0) ? 'danger' : saIn > 0 ? 'info' : 'muted', `SA 收 ${fmtNum(saIn)} / 发 ${fmtNum(saOut)} 包`)
+    : null;
+
   const epStrip = h('div', { class: 'sec-panel sec-endpoint-strip' },
     h('div', { class: 'sec-ep-chain' },
       mkEpPill('隧道接口 · ', localEp, '未分配'),
       h('span', { class: 't-caption t-muted mono' }, '⇄'),
       mkEpPill('', remoteEp, '未配置远端地址'),
+      encapBadge,
+      saPktBadge,
       renderBadge(hwActive ? 'ok' : gw.hw_enabled ? 'info' : 'muted', gw.hw_enabled ? '硬件 AES-GCM 加速' : '内核加密转发', hwActive)
     ),
     h('div', { class: 'subtabs sym-subtabs', role: 'group', 'aria-label': '出站分流模式' }, sBtnMode, gBtnMode)
   );
+
+  const encapSwitch = mkSwitch(
+    h('span', { class: 'bespoke-title-row' }, renderBespokeSvg('ipsec-udp4500', { width: 18, style: { '--fo-accent': 'var(--accent)' } }), 'UDP 4500 封装 (encap)'),
+    '防止运营商丢弃原生 ESP 协议 50',
+    encapOn,
+    async (next) => {
+      if (rp || !inst) return;
+      encapSwitch.chk.disabled = true;
+      await wrap(async () => {
+        try {
+          const r = await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'save', encap: next }, LONG_OPTS);
+          ctx.store.toast(r?.message || (next ? '已开启 UDP 4500 封装（重连隧道生效）' : '已关闭 UDP 4500 封装'), 'ok');
+          await reload();
+        } catch (e) {
+          encapSwitch.chk.checked = !next;
+          encapSwitch.chk.disabled = rp || !inst;
+          ctx.store.toast(`保存封装模式失败：${errMsg(e)}`, 'danger');
+        }
+      });
+    },
+    rp || !inst
+  );
+  encapSwitch.chk.setAttribute('role', 'switch');
+  encapSwitch.chk.setAttribute('aria-label', 'UDP 4500 封装 (encap)');
+
+  const failoverCallout = (blackhole || failover)
+    ? h(
+        'div',
+        { class: 'ipsec-failover-callout', role: 'alert' },
+        h(
+          'div',
+          { class: 'ipsec-callout-main' },
+          h(
+            'strong',
+            { class: 'ipsec-callout-title bespoke-title-row' },
+            renderBespokeSvg('alert-blackhole', { width: 18, style: { '--fo-alert': 'var(--danger)' } }),
+            blackhole ? '检测到 IPsec 隧道数据面黑洞（已自动旁路直连）' : 'IPsec 隧道故障降级（已自动旁路直连）'
+          ),
+          h('p', { class: 'ipsec-callout-desc' }, failoverReason || '隧道有发出无回包或握手超时，路由器已自动撤回隧道劫持改走宽带直连，避免全网断网。'),
+          hasSaPkts ? h('div', { class: 'mono t-caption ipsec-callout-meta' }, `封装模式：${encapMode === 'udp' ? 'TUNNEL-in-UDP (4500)' : encapMode === 'esp' ? 'TUNNEL (原生 ESP 50)' : '未知'} · SA 收包 ${fmtNum(saIn)} / 发包 ${fmtNum(saOut)}`) : null
+        ),
+        h(
+          'div',
+          { class: 'row', style: { gap: '8px', flexShrink: 0 } },
+          !encapOn
+            ? sBtn('开启 UDP 4500 并重连', 'btn-sm btn-primary', (ev) => wrap(async () => {
+                const b = ev?.currentTarget;
+                if (b) b.disabled = true;
+                try {
+                  await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'save', encap: true }, LONG_OPTS);
+                  await ctx.api.post(`${SEC_API}ipsec-gw`, { action: 'restart' }, LONG_OPTS);
+                  ctx.store.toast('已启用 UDP 4500 封装并触发重连', 'ok');
+                  await reload();
+                } catch (e) {
+                  ctx.store.toast(`操作失败：${errMsg(e)}`, 'danger');
+                  if (b) b.disabled = rp || !inst;
+                }
+              }), rp || !inst)
+            : null,
+          sBtn('立即重试', 'btn-sm', (ev) => runAct('restart', '重连', ev?.currentTarget), rp || !inst || !en)
+        )
+      )
+    : null;
 
   const rcB = sBtn('重连隧道', 'btn-sm', () => runAct('restart', '重连', rcB), rp || !inst || !en, { style: ACT_BTN_STYLE });
   const rlB = sBtn('更新分流规则库', 'btn-sm', () => runAct('update_rules', '更新规则', rlB), rp || !inst, { style: ACT_BTN_STYLE });
@@ -330,13 +423,15 @@ function renderIpsecGwSection(ctx, gw, reload, activeProxy, track = null) {
     ),
     stk(
       !inst ? renderAlert('warn', '未检测到 IPsec 网关组件', '请先在软件商店安装 strongSwan 与 IPsec 分流网关组件。') : null,
+      failoverCallout,
       telGrid([
-        ['隧道连接状态', !inst ? '未安装' : up ? '已建立连接' : en ? '等待握手' : '已关闭', [gw.xfrm0_v4, gw.xfrm0_v6].filter(Boolean).join(' · ') || '虚拟隧道接口', tone === 'muted' ? 'neutral' : tone],
-        ['硬件加解密吞吐', hwActive ? (gw.hw_bytes != null ? fmtBytes(gw.hw_bytes) : '—') : gw.hw_enabled ? '硬件就绪' : '未启用', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错误 · ${fmtNum(hwFbk)} 回退` : '产生隧道流量后实时统计', hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
-        ['隧道分流流量', inst && en && gw.routed_bytes != null ? fmtBytes(gw.routed_bytes) : '--', inst && en ? `${fmtNum(rtPkts)} 包 · ${isG ? '全局模式' : '智能分流'}` : '开启隧道后统计', en && rtPkts > 0 ? 'info' : 'neutral'],
-        ['国内分流规则库', `${ready} / 3 就绪`, `IPv4 ${rf[0] ? '正常' : '缺失'} · IPv6 ${rf[1] ? '正常' : '缺失'} · 域名 ${rf[2] ? '正常' : '缺失'}${rSz ? ` (${fmtBytes(rSz)})` : ''}`, ready === 3 ? 'ok' : ready ? 'warn' : 'neutral'],
+        ['隧道连接状态', !inst ? '未安装' : blackhole ? '数据面黑洞' : failover ? '已旁路直连' : up ? '已建立连接' : en ? '等待握手' : '已关闭', [gw.xfrm0_v4, gw.xfrm0_v6].filter(Boolean).join(' · ') || '虚拟隧道接口', tone === 'muted' ? 'neutral' : tone],
+        ['封装与 SA 报文', encapMode === 'udp' ? 'TUNNEL-in-UDP' : encapMode === 'esp' ? 'TUNNEL (ESP)' : (encapOn ? 'UDP 4500' : '原生 ESP'), hasSaPkts ? `收 ${fmtNum(saIn)} 包 · 发 ${fmtNum(saOut)} 包` : (hwActive ? `硬件 ${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错` : '待建立 CHILD_SA'), (blackhole || (saOut > 0 && saIn === 0)) ? 'danger' : encapMode === 'udp' ? 'ok' : 'neutral'],
+        ['硬件加解密吞吐', hwActive ? (gw.hw_bytes != null ? fmtBytes(gw.hw_bytes) : '—') : gw.hw_enabled ? '硬件就绪' : '未启用', hwActive ? `${fmtNum(hwPkts)} 包 · ${fmtNum(hwErr)} 错误 · ${fmtNum(hwFbk)} 回退` : (en && gw.routed_bytes != null ? `分流 ${fmtBytes(gw.routed_bytes)} · ${fmtNum(rtPkts)} 包` : '产生隧道流量后实时统计'), hwActive ? (hwErr || hwFbk ? 'warn' : 'ok') : 'neutral'],
+        ['国内分流规则库', `${ready} / 3 就绪`, ready === 3 ? `v4 · v6 · 域名${rSz ? ` (${fmtBytes(rSz)})` : ''}` : `IPv4 ${rf[0] ? '正常' : '缺失'} · IPv6 ${rf[1] ? '正常' : '缺失'} · 域名 ${rf[2] ? '正常' : '缺失'}`, ready === 3 ? 'ok' : ready ? 'warn' : 'neutral'],
       ]),
       epStrip,
+      encapSwitch.row,
       spread(
         muted(gw.custom_swanctl ? `自定义连接配置：${(gw.custom_swanctl_files || []).join(', ') || 'custom.conf'}` : (remoteEp ? `IKEv2 PSK · 远端 ${remoteEp}` : '点击右上角「节点配置」填写远端服务器与密钥'), Boolean(remoteEp || gw.custom_swanctl)),
         rowBox(8, rcB, rlB)
@@ -368,10 +463,68 @@ export async function installMihomo(ctx, btn, reload) {
   } catch (e) { ctx.store.toast(`安装失败：${errMsg(e)}`, 'danger'); btn.disabled = isReplay(ctx); btn.textContent = o; }
 }
 
+// Match ferro-apid's explicit prefix and address-family contract. URL parses
+// bracketed IPv6 locally; the character check prevents host names or scopes.
+function directCidrs(input, version) {
+  const lines = input.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (lines.length > 4096) throw new Error('IPv' + version + ' 最多 4096 条');
+  for (const [index, line] of lines.entries()) {
+    const match = /^([a-fA-F0-9.:]+)\/([1-9]\d{0,2})$/.exec(line);
+    let valid = false;
+    if (match) {
+      const [, addr, prefix] = match;
+      if (version === 4) valid = +prefix <= 32 && validIpv4(addr) && !/(^|\.)0\d/.test(addr);
+      else if (+prefix <= 128 && addr.includes(':')) {
+        try { valid = new URL(P_HTTP + '[' + addr + ']/').hostname.startsWith('['); } catch {}
+      }
+    }
+    if (!valid) throw new Error('IPv' + version + ' 第 ' + (index + 1) + ' 条网段无效');
+  }
+  return [...new Set(lines)];
+}
+
+function directPanel(ctx, cfg, rp) {
+  const supported = typeof cfg.direct_offload === 'boolean';
+  const locked = rp || !supported;
+  const sw = mkSwitch('TPROXY 直连硬件旁路', supported ? '国内地址优先直连，符合条件的流量交给 ZCAM' : '当前设备未提供旁路配置',
+    cfg.direct_offload === true, null, locked);
+  sw.chk.setAttribute('aria-label', 'TPROXY 直连硬件旁路');
+  const field = (version, example) => {
+    const key = 'direct_cidrs_v' + version;
+    const input = h('textarea', { class: 'textarea mono direct-networks', rows: 2, spellcheck: 'false',
+      'aria-label': 'IPv' + version + ' 直连网段', placeholder: example, disabled: locked });
+    input.value = Array.isArray(cfg[key]) ? cfg[key].join('\n') : '';
+    return { key, input, version, el: mkField('IPv' + version + ' · CIDR', input) };
+  };
+  const fields = [field(4, '10.20.0.0/16'), field(6, 'fd00:10::/48')];
+  const presets = h('div', { class: 'spread' },
+    h('b', null, '自定义直连网段'),
+    sBtn('国内直连', 'btn-sm', () => {
+      if (locked) return;
+      sw.chk.checked = true;
+      ctx.store.toast('已选国内直连，自定义网段保留。保存后生效', 'info');
+    }, locked));
+  const el = h('section', { class: 'direct-bypass' }, sw.row, presets,
+    fgrid(...fields.map(f => f.el)),
+    h('span', { class: 'direct-hint' }, '每行一个网段。私有地址默认直连，无需重复添加。'));
+  function read(mode) {
+    if (!supported) return {};
+    if (mode !== 'tproxy') return { direct_offload: false };
+    const result = { direct_offload: sw.chk.checked };
+    for (const f of fields) {
+      try { result[f.key] = directCidrs(f.input, f.version); }
+      catch (e) { warn(ctx, e.message, f.input); return null; }
+    }
+    return result;
+  }
+  return { el, read };
+}
+
+
 async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false, track = null) {
   const rp = isReplay(ctx);
   const body = stk(h('div', { class: 'empty-box' }, `正在加载 ${c.t}…`));
-  ctx.store.openDrawer(`${c.t} · 配置与启停`, body, { subtitle: c.sub, wide: true });
+  ctx.store.openDrawer(`${c.t} · 配置与启停`, body, { wide: true });
 
   const paint = async (errBanner = null, wantFocus = false) => {
     try {
@@ -398,7 +551,16 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
               const m = r?.message || `${c.t} 未正常存活（已自动撤回透明拦截规则防断网），请查看下方运行日志`;
               ctx.store.toast(m, 'danger'); await reload(); await paint(m); return;
             }
-            ctx.store.toast(r?.message || `${c.t} 已${lbl}`, 'ok'); await reload(); await paint();
+            if (isTxPending(r)) {
+              // Hand the pending edit back to the shell's confirmation bar.
+              // Never close a different drawer opened during a slow request.
+              if (ctx.store.getState().drawer?.content === body) ctx.store.closeDrawer();
+              await reload();
+              return;
+            }
+            ctx.store.toast(r?.message || `${c.t} 已${lbl}`, 'ok');
+            await reload();
+            if (ctx.store.getState().drawer?.content === body) await paint();
           } catch (e) { const m = errMsg(e); ctx.store.toast(`${lbl}失败：${m}`, 'danger'); errHost.appendChild(renderAlert('danger', `${lbl}失败`, m)); if (btn) btn.disabled = false; }
         };
         return track ? track(runOp) : runOp();
@@ -406,10 +568,10 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
 
       const guardIpsec = (fn) => (!ipsecOn ? fn() : confirmModal(ctx, {
         title: '硬件 IPsec 互斥提醒', confirmLabel: '仍要启动', tone: 'primary',
-        message: '方案一硬件 IPsec 隧道已开启，建议先关闭避免出站路由冲突。仍要启动吗？', onConfirm: fn,
+        message: 'IPsec 隧道已开启，建议先关闭避免出站路由冲突。仍要启动吗？', onConfirm: fn,
       }));
 
-      const subIn = mkInput({ class: 'input mono', type: 'url', disabled: rp, placeholder: hasSub ? '已保存（留空直接更新订阅，或粘贴新链接覆盖）' : `粘贴 ${c.rec ? 'Clash YAML' : 'JSON'} 订阅地址 (${P_HTTPS}...)` });
+      const subIn = mkInput({ class: 'input mono', type: 'url', disabled: rp, placeholder: hasSub ? '留空沿用已保存的订阅' : '粘贴订阅地址' });
       const subB = sBtn('立即拉取订阅', 'btn-sm btn-primary', async () => {
         const u = subIn.value.trim();
         if (u && !validSubUrl(u)) return warn(ctx, `须以 ${P_HTTP}/${P_HTTPS} 开头`, subIn);
@@ -422,16 +584,20 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
         spread(rowBox(8, h('strong', { class: 'sub-head' }, c.rec ? 'Clash 订阅导入' : '订阅链接导入'), renderBadge(hasSub ? 'ok' : 'muted', hasSub ? '已绑定' : '未绑定')), d?.sub_updated_at ? muted(fmtTs(d.sub_updated_at), true) : null),
         hasSub && subPrev ? h('div', { class: 'sec-chip is-ok', title: subPrev }, subPrev) : null,
         h('div', { class: 'sec-input-row sec-sub-bar' }, subIn, subB),
-        muted(c.rec ? '拉取 Clash YAML（最大 2 MiB），自动对齐透明代理端口与防环回标记，运行中平滑重载。' : '拉取 JSON 订阅（最大 2 MiB）或在下方直接粘贴配置。')
+        muted(c.rec ? '支持 Clash YAML，最大 2 MiB' : '支持 JSON，最大 2 MiB')
       );
 
-      const enSw = mkSwitch('开机自动启动', '系统重启后自动拉起代理服务', cfg.enabled ?? d?.enabled ?? false, null, rp);
+      const enSw = mkSwitch('开机自动启动', '', cfg.enabled ?? d?.enabled ?? false, null, rp);
       const rawMode = String(cfg.mode || d?.mode || 'tproxy').toLowerCase();
       let curMode = PROXY_MODES.some((m) => m.value === rawMode) ? rawMode : 'tproxy';
       const tpIn = nIn(cfg.tproxy_port ?? d?.tproxy_port ?? c.dt, 1, 65535, String(c.dt), rp);
       const wuIn = c.wu ? nIn(cfg.webui_port ?? d?.webui_port ?? c.dw, 0, 65535, '0 关闭', rp) : null;
-      const tpField = mkField('透明代理监听端口', tpIn, renderBadge('info', `标记 ${mark}`), `出站防环回标记 ${mark} (255)`);
-      const syncM = () => { tpField.style.display = curMode === 'tproxy' ? 'flex' : 'none'; };
+      const tpField = mkField('透明代理端口', tpIn, renderBadge('info', `防环回标记 ${mark}`));
+      const direct = directPanel(ctx, { ...d, ...cfg }, rp);
+      const syncM = () => {
+        tpField.style.display = curMode === 'tproxy' ? 'flex' : 'none';
+        direct.el.hidden = curMode !== 'tproxy';
+      };
       const modeTabsHost = h('div');
       const paintModeTabs = () => {
         clearEl(modeTabsHost);
@@ -466,22 +632,45 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
       const logText = fmtLog(d) || '暂无运行日志。';
       const pre = h('pre', { class: 'code-block sec-log-pre' }, logText);
 
+      const advanced = h('details', { class: 'proxy-more', open: wantFocus || !hasSaved },
+        h('summary', null, '订阅、端口与配置文件'));
+      let saving = false;
       const doSave = (restart, btn) => {
+        if (isReplay(ctx) || saving) return;
+        const bypass = direct.read(curMode);
+        if (!bypass) return;
         const tp = Number(tpIn.value || c.dt);
-        if (curMode === 'tproxy' && !intRange(tp, 1, 65535)) return warn(ctx, '透明代理端口须为 1–65535', tpIn);
+        if (curMode === 'tproxy' && !intRange(tp, 1, 65535)) { advanced.open = true; return warn(ctx, '透明代理端口须为 1–65535', tpIn); }
         const wp = c.wu && wuIn.value.trim() ? Number(wuIn.value) : 0;
-        if (c.wu && !intRange(wp, 0, 65535)) return warn(ctx, '控制面板端口须为 0–65535', wuIn);
+        if (c.wu && !intRange(wp, 0, 65535)) { advanced.open = true; return warn(ctx, '控制面板端口须为 0–65535', wuIn); }
         const sendCfg = dirty || utf8ByteLen(area.value) <= 524288;
         if (sendCfg && utf8ByteLen(area.value) > 524288) return warn(ctx, '配置超过 512 KiB 上限');
         if ((restart || enSw.chk.checked) && !area.value.trim()) return warn(ctx, '请先导入订阅或填入配置', area);
         if (sendCfg && c.json && area.value.trim()) {
           try { const v = JSON.parse(area.value); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; } catch { return warn(ctx, 'JSON 须为合法对象', area); }
         }
-        const go = () => applyCore({ action: 'save', enabled: enSw.chk.checked, mode: curMode, tproxy_port: tp, webui_port: wp, restart, ...(sendCfg ? { config_content: area.value } : {}) }, restart ? '保存并应用' : '保存', restart, btn);
+        const go = async () => {
+          if (saving || isReplay(ctx)) return;
+          saving = true;
+          s1.disabled = true;
+          if (s2) s2.disabled = true;
+          try {
+            await applyCore({ action: 'save', enabled: enSw.chk.checked, mode: curMode, ...bypass,
+              tproxy_port: tp, webui_port: wp, restart, ...(sendCfg ? { config_content: area.value } : {}) },
+              restart ? '保存并应用' : '保存', restart, btn);
+          } finally {
+            saving = false;
+            s1.disabled = isReplay(ctx);
+            if (s2) s2.disabled = isReplay(ctx);
+          }
+        };
         return restart ? guardIpsec(go) : go();
       };
 
       const cfgP = d?.config_path || c.cfg;
+      advanced.appendChild(stk(subBox,
+        fgrid(tpField, c.wu ? mkField('控制面板端口', wuIn, null, '0 表示关闭') : null),
+        mkField('配置文件 · ' + cfgP, area, szB), szBar));
       const webH = run && c.wu && Number(d?.webui_port || 0) > 0 ? uiUrl(d.webui_port, d.webui_path || '/ui') : '';
       const recoverReload = async () => { await reload(); await paint(); };
       const ctls = !inst
@@ -503,21 +692,19 @@ async function openProxyDrawer(ctx, c, reload, ipsecOn = false, focusSub = false
       const s1 = sBtn('保存配置', '', () => doSave(false, s1), rp);
       const s2 = inst ? sBtn('保存并应用', 'btn-primary', () => doSave(true, s2), rp) : null;
       const stTone = !inst ? (hasSaved ? 'warn' : 'muted') : run ? 'ok' : 'muted';
-      const stLabel = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? (d?.pid ? `运行中 · PID ${d.pid}` : '运行中') : '已停止';
+      const stLabel = !inst ? (hasSaved ? '待恢复内核' : '未安装') : run ? '运行中' : '已停止';
       clearEl(body);
       body.appendChild(stk(
         errHost,
         !inst ? renderAlert('warn', '内核程序未安装，历史配置已安全保留', '您的配置文件与订阅链接均已完整保留，点击「一键恢复内核」即可安装核心并按原配置无损恢复。') : null,
-        h('div', { class: 'sec-panel sec-drawer-bar' }, rowBox(8, renderBadge(stTone, stLabel, true), muted(cfgP, true)), rowBox(6, ...ctls)),
-        subBox,
-        enSw.row,
+        h('div', { class: 'sec-panel sec-drawer-bar' }, renderBadge(stTone, stLabel, true), rowBox(6, ...ctls)),
         mkField('代理转发模式', modeTabsHost),
-        fgrid(tpField, c.wu ? mkField('Web 控制面板端口', wuIn, null, '0 表示关闭') : null),
-        h('div', { class: 'stack', style: { gap: '6px' } }, mkField(`配置文件 (${cfgP})`, area, szB), szBar),
-        h('div', { class: 'row sec-row-end' }, s1, s2),
-        h('div', { class: 'soft-panel stack' },
-          spread(h('strong', { class: 'sub-head' }, '最近运行日志（60 行）'), mkBtn('复制日志', 'btn-sm btn-ghost', () => copyText(ctx, pre.textContent, '已复制日志'))),
-          pre)
+        direct.el,
+        enSw.row,
+        advanced,
+        h('details', { class: 'proxy-more' }, h('summary', null, '运行日志'),
+          stk(mkBtn('复制日志', 'btn-sm btn-ghost', () => copyText(ctx, pre.textContent, '已复制日志')), pre)),
+        h('div', { class: 'row sec-row-end proxy-save' }, s1, s2)
       ));
       if (wantFocus) setTimeout(() => subIn.focus?.(), 30);
     } catch (e) { clearEl(body); body.appendChild(renderAlert('danger', '读取配置失败', errMsg(e))); }
@@ -561,7 +748,7 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
     const chips = [];
     if (inst || hasSaved) {
       chips.push(h('span', { class: 'sec-chip' }, mode === 'tproxy' ? `TPROXY :${Number(a.tproxy_port || c.dt)}` : mode.toUpperCase()));
-      if (mode === 'tproxy') chips.push(h('span', { class: 'sec-chip' }, `mark ${a.self_mark || '0xff'}`));
+      if (mode === 'tproxy' && a.direct_offload === true) chips.push(h('span', { class: 'sec-chip is-ok' }, '直连旁路'));
       if (c.wu && wp > 0) chips.push(h('span', { class: 'sec-chip' }, `面板 :${wp}`));
       if (!inst && hasSaved && cfgBytes > 0) chips.push(h('span', { class: 'sec-chip' }, fmtBytes(cfgBytes)));
     } else {
@@ -590,27 +777,30 @@ function buildEnginesCard(ctx, apps, reload, ipsecOn = false, track = null) {
   });
 
   return renderCard(
-    mkHead(headB('订阅分流代理内核', running ? 'ok' : savedUninst ? 'warn' : 'muted', running ? `${running.t} 运行中` : savedUninst ? `${savedUninst.t} 已保留配置 · 待恢复` : '未启用', Boolean(running))),
+    mkHead(headB('代理服务', running ? 'ok' : savedUninst ? 'warn' : 'muted', running ? `${running.t} 运行中` : savedUninst ? `${savedUninst.t} 已保留配置 · 待恢复` : '未启用', Boolean(running))),
     stk(
       guide,
       savedUninst ? renderAlert('warn', `已保留 ${savedUninst.t} 配置与订阅`, '系统升级后已完整保留原有配置文件与订阅信息，点击「一键恢复内核」即可无损恢复运行，也可先点击「查看配置」核对。') : null,
-      ipsecOn ? renderAlert('warn', '硬件 IPsec 隧道运行中', '与透明代理分流互斥，建议先切回方案一关闭 IPsec 隧道。') : null,
+      ipsecOn ? renderAlert('warn', '硬件 IPsec 隧道运行中', '与透明代理分流互斥，建议先关闭 IPsec 隧道。') : null,
       h('div', { class: 'sec-engine-grid' }, ...cards)
     )
   );
 }
 
-export async function renderGlobalProxyView(ctx) {
+export async function renderGlobalProxyView(ctx, forceTab = null) {
   const vs = ctx?.viewState || {};
   const requested = new URLSearchParams((ctx.store.getState?.().route?.hash || '').split('?')[1] || '').get('core');
   const selected = PROXY_CORES.find(c => c.id === requested);
-  let tab = selected && !vs.proxyOpened ? 'proxy' : ['ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
+  let tab = forceTab === 'ipsec' ? 'ipsec' : selected && !vs.proxyOpened ? 'proxy' : ['ipsec', 'proxy'].includes(vs.proxyTab) ? vs.proxyTab : null;
   const { busy, track } = mkBusy();
   const { host, refresh } = createRevMount(async (reload) => {
     const [gwRes, appRes] = await Promise.allSettled([ctx.api.get(`${SEC_API}ipsec-gw`), ctx.api.get(`${APP_API}?app=all`)]);
     const apps = appRes.status === 'fulfilled' && Array.isArray(appRes.value?.apps) ? appRes.value.apps : [];
     const gw = gwRes.status === 'fulfilled' ? (gwRes.value || {}) : {};
     const gwOk = gwRes.status === 'fulfilled';
+    if (gwOk && Array.isArray(gw.network_alerts)) {
+      ctx.store.setNetworkAlerts?.(gw.network_alerts);
+    }
     const ipsecEn = gwOk && Boolean(gw.enabled);
     const ipsecUp = Boolean(gw.installed) && ipsecEn && Boolean(gw.tunnel_up);
     const hwOn = ipsecUp && Boolean(gw.hw_enabled) && Number(gw.hw_packets || 0) > 0;
@@ -624,7 +814,7 @@ export async function renderGlobalProxyView(ctx) {
 
     const gwNode = gwOk ? renderIpsecGwSection(ctx, gw, reload, activeProxy || null, track) : renderLoadError('硬件加密加速 IPsec 分流网关', gwRes.reason, reload);
     const engNode = appRes.status === 'rejected' ? renderLoadError('订阅分流代理内核', appRes.reason, reload) : buildEnginesCard(ctx, apps, reload, ipsecEn, track);
-    const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : hwOn ? ['ok', '运行中 · 硬件加速'] : ipsecUp ? ['ok', '已连接'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
+    const ipB = !gwOk ? ['warn', '异常'] : !gw.installed ? ['warn', '未安装'] : (gw.dataplane_blackhole || gw.failover_active) ? ['danger', '故障旁路'] : hwOn ? ['ok', '运行中 · 硬件加速'] : ipsecUp ? ['ok', '已连接'] : ipsecEn ? ['warn', '待建连'] : ['muted', '未开启'];
     const pxB = appRes.status === 'rejected' ? ['warn', '读取异常'] : anyRun ? ['ok', `运行中 · ${anyRun.t}`] : anySavedProxy ? ['warn', `待恢复 · ${anySavedProxy.t}`] : ['muted', '未启用'];
 
     const panel = h('div');
@@ -644,8 +834,8 @@ export async function renderGlobalProxyView(ctx) {
       btns.push({ id, el }); return el;
     };
     const sw = h('div', { class: 'sec-plan-grid' },
-      mkScen('ipsec', '方案一 · 自建服务器专线（硬件加密 IPsec）', ipB, '硬件 AES-GCM 加密引擎 · 国内外智能分流 · 极低处理器负载'),
-      mkScen('proxy', '方案二 · 订阅规则代理（Mihomo / Sing-box / Xray）', pxB, '支持 Clash YAML / VLESS / Reality · 透明代理与虚拟网卡模式')
+      mkScen('ipsec', 'IPsec 专线', ipB, '硬件加密与智能分流'),
+      mkScen('proxy', '订阅代理', pxB, 'Mihomo · Sing-box · Xray')
     );
     sync();
     if (selected && !vs.proxyOpened && gwOk && appRes.status === 'fulfilled'

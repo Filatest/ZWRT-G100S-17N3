@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.0 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
+// FerroOS 6.1.1 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
 
 import { overviewLink, optical } from '../views/overview/link.js';
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtBitRate, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
@@ -13,7 +13,8 @@ import {
   resolveSidebarSubItem,
 } from '../lib/router.js';
 
-import { renderNavIconSvg, renderBrandLogoSvg } from '../lib/icons.js';
+import { renderNavIconSvg, renderBrandLogoSvg, renderUiIconSvg } from '../lib/icons.js';
+import { renderBespokeSvg } from '../lib/bespoke-svgs.js';
 
 export const ROUTE_TOPIC_MAP = {
   overview: ['overview', 'clients'],
@@ -251,7 +252,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
   let lastRouteDomain = '';
   let expandedDomains = new Set([store.getState().route?.domain || 'overview']);
 
-  let sidebarHost, topbarHost, bannerHost, subnavHost, viewHost, dockHost, moreSheetHost, drawerHost, modalHost, logoutModalHost, cmdkHost, toastHost, veilHost;
+  let sidebarHost, topbarHost, bannerHost, subnavHost, viewHost, dockHost, moreSheetHost, drawerHost, modalHost, logoutModalHost, cmdkHost, netAlertHost, toastHost, veilHost;
+  const dismissedAlertIds = new Set();
+  const shownResolvedIds = new Set();
+  const retryingAlertIds = new Set();
+  let lastDismissedAlertCount = 0;
   let loginSubEl = null;
   let sbClientCountEl = null, sbBrandSubEl = null, sbHostEl = null, dockClientCountEl = null;
   let tbStatusEl = null, tbStatusTextEl = null, tbRttEl = null, tbSepEl = null, tbUptimeEl = null;
@@ -673,6 +678,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     modalHost = h('div', null);
     logoutModalHost = h('div', null);
     cmdkHost = h('div', null);
+    netAlertHost = h('div', { class: 'net-alert-stack', role: 'region', 'aria-label': '网络故障预警', 'aria-live': 'assertive' });
     toastHost = h('div', { class: 'toast-stack', 'aria-live': 'polite' });
 
     rootEl.appendChild(h('div', { class: 'wb-root page' }, sidebarHost, mainCol));
@@ -683,6 +689,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     rootEl.appendChild(modalHost);
     rootEl.appendChild(logoutModalHost);
     rootEl.appendChild(cmdkHost);
+    rootEl.appendChild(netAlertHost);
     rootEl.appendChild(toastHost);
     shellMounted = true;
   }
@@ -759,11 +766,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
         },
         style: { cursor: 'pointer' },
       },
-      renderBrandLogoSvg({ size: 36 }),
+      renderBrandLogoSvg({ size: 28 }),
       h(
         'div',
         { class: 'sb-brand-text' },
-        h('span', { class: 'sb-brand-title' }, 'FerroOS 6.1.0'),
+        h('span', { class: 'sb-brand-title' }, 'FerroOS'),
         sbBrandSubEl
       )
     );
@@ -1057,7 +1064,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               'div',
               { style: { minWidth: 0 } },
               h('strong', null, board.model),
-              h('small', { class: 'mono' }, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS 6.1.0')
+              h('small', { class: 'mono' }, uptime != null ? `已运行 ${fmtDuration(uptime)}` : 'FerroOS')
             )
           ),
           h(
@@ -1218,9 +1225,30 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     }
     patchTopbarLive(st);
 
+    const activeNetAlerts = collectNetworkAlerts(st).filter((a) => a.severity === 'error' || a.severity === 'warning');
+    const dismissedCount = activeNetAlerts.filter((a) => dismissedAlertIds.has(a.id)).length;
+    lastDismissedAlertCount = dismissedCount;
+
     const tools = h(
       'div',
       { class: 'tb-tools utility-cluster' },
+      dismissedCount > 0
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm net-alert-reopen-pill',
+              title: '查看当前未恢复的隧道或代理异常提醒',
+              onClick: () => {
+                for (const a of activeNetAlerts) dismissedAlertIds.delete(a.id);
+                renderNetworkAlerts();
+                renderTopbar();
+              },
+            },
+            renderUiIconSvg('warn', 14),
+            `异常提醒 (${dismissedCount})`
+          )
+        : null,
       isPasswordEmpty()
         ? h(
             'button',
@@ -1258,7 +1286,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
           onClick: () => store.setCmdkOpen(true),
         },
         renderNavIconSvg('search', 'nav-ic'),
-        h('span', null, '快捷跳转…'),
+        h('span', null, '快捷跳转'),
         h('kbd', { class: 'mono' }, '⌘K')
       ),
       h(
@@ -1962,12 +1990,172 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               h('kbd', { class: 'kbd' }, 'ESC'),
               h('span', null, '关闭')
             ),
-            h('span', { class: 'mono' }, 'FerroOS 6.1.0 · ⌘K')
+            h('span', { class: 'mono' }, 'FerroOS · ⌘K')
           )
         )
       )
     );
     setTimeout(() => { try { input.focus(); } catch (_) {} }, 20);
+  }
+
+  function collectNetworkAlerts(st = store.getState()) {
+    const primary = Array.isArray(st?.networkAlerts) ? st.networkAlerts : [];
+    const fromOv = Array.isArray(st?.overview?.network_alerts) ? st.overview.network_alerts : [];
+    const src = primary.length ? primary : fromOv;
+    const seen = new Set();
+    const out = [];
+    for (const item of src) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || `${item.source || 'net'}-${item.state || item.severity || 'alert'}`).trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ ...item, id });
+    }
+    return out;
+  }
+
+  function renderNetworkAlerts() {
+    if (!netAlertHost || shellDestroyed) return;
+    const st = store.getState();
+    const list = collectNetworkAlerts(st);
+
+    // Emit one crisp auto-dismiss emerald recovery toast per resolved alert id
+    for (const a of list) {
+      if (a.severity === 'resolved' || a.state === 'recovered') {
+        if (!shownResolvedIds.has(a.id)) {
+          shownResolvedIds.add(a.id);
+          store.toast(a.message || a.title || '隧道已恢复，已自动切回加密加速', 'ok', 6000);
+        }
+      }
+    }
+
+    const active = list.filter((a) => a.severity === 'error' || a.severity === 'warning');
+    const visible = active.filter((a) => !dismissedAlertIds.has(a.id)).slice(0, 3);
+    const nextDismissedCount = active.length - visible.length;
+
+    clear(netAlertHost);
+    for (const a of visible) {
+      const isErr = a.severity === 'error';
+      const isProxy = a.source === 'proxy';
+      const isBypass = a.state === 'degraded_bypass';
+      const stateLabel = isBypass
+        ? '已自动旁路直连'
+        : a.state === 'down'
+          ? (isProxy ? '代理已停止' : '隧道已断开')
+          : (isProxy ? '代理异常' : '隧道异常');
+      const encapTxt = a.tunnel_encap === 'udp'
+        ? 'UDP 4500'
+        : a.tunnel_encap === 'esp'
+          ? '原生 ESP (50)'
+          : '';
+      const pktTxt = (a.in_packets != null || a.out_packets != null)
+        ? `发 ${Number(a.out_packets || 0).toLocaleString('en-US')} / 收 ${Number(a.in_packets || 0).toLocaleString('en-US')} 包`
+        : '';
+      const isRetrying = retryingAlertIds.has(a.id);
+      const isReplay = Boolean(api?.isReplayMode?.() || st.viewMode === 'replay');
+      const retryBtn = a.can_retry !== false
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn btn-sm net-alert-retry',
+              disabled: isRetrying || isReplay,
+              onClick: async () => {
+                if (retryingAlertIds.has(a.id) || isReplay) return;
+                retryingAlertIds.add(a.id);
+                renderNetworkAlerts();
+                try {
+                  if (isProxy) {
+                    const appId = String(a.app || a.proxy_id || 'mihomo');
+                    await api.post('/api/system/app-config', { app: appId, action: 'restart' }, { timeoutMs: 30000 });
+                  } else {
+                    await api.post('/api/security/ipsec-gw', { action: 'restart' }, { timeoutMs: 30000 });
+                  }
+                  store.toast('已触发重连，正在检测链路状态…', 'info', 3500);
+                  await Promise.resolve(store.refreshOverview?.()).catch(() => {});
+                } catch (err) {
+                  store.toast(`重试失败：${err?.message || err}`, 'danger', 4500);
+                } finally {
+                  retryingAlertIds.delete(a.id);
+                  if (!shellDestroyed) renderNetworkAlerts();
+                }
+              },
+            },
+            renderUiIconSvg('refresh', 13),
+            isRetrying ? '正在重试…' : '立即重试'
+          )
+        : null;
+
+      const targetRoute = String(a.action_route || (isProxy ? 'security/proxy' : 'security/ipsec-gw')).replace(/^#?\/?/, '');
+      const inspectBtn = h(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-sm btn-primary net-alert-inspect',
+          onClick: () => {
+            store.setMobileNav(false);
+            store.navigate(targetRoute);
+          },
+        },
+        a.action_label || '前往排查'
+      );
+
+      const dismissBtn = h(
+        'button',
+        {
+          type: 'button',
+          class: 'net-alert-close',
+          title: '本次会话不再弹窗提示此故障',
+          'aria-label': '关闭提醒',
+          onClick: () => {
+            dismissedAlertIds.add(a.id);
+            renderNetworkAlerts();
+            renderTopbar();
+          },
+        },
+        renderUiIconSvg('x', 14)
+      );
+
+      netAlertHost.appendChild(
+        h(
+          'article',
+          {
+            class: `net-alert-card ${isErr ? 'is-error' : 'is-warning'}`,
+            role: 'alertdialog',
+            'aria-label': a.title || '网络异常警告',
+            'data-alert-id': a.id,
+          },
+          h(
+            'div',
+            { class: 'net-alert-head' },
+            h('span', { class: `net-alert-icon ${isErr ? 'is-error' : 'is-warning'}` },
+              renderBespokeSvg('alert-blackhole', { width: 18, style: { '--fo-alert': isErr ? 'var(--danger)' : 'var(--warn)' } })
+            ),
+            h(
+              'div',
+              { class: 'net-alert-head-txt' },
+              h('strong', { class: 'net-alert-title' }, a.title || (isProxy ? '代理服务连接异常' : 'IPsec 隧道连接异常')),
+              h('span', { class: `badge ${isErr ? 'badge-danger' : 'badge-warn'}` }, stateLabel)
+            ),
+            dismissBtn
+          ),
+          a.message ? h('p', { class: 'net-alert-msg' }, a.message) : null,
+          encapTxt || pktTxt
+            ? h(
+                'div',
+                { class: 'net-alert-meta mono' },
+                encapTxt ? h('span', { class: 'net-alert-chip' }, encapTxt) : null,
+                pktTxt ? h('span', { class: 'net-alert-chip' }, pktTxt) : null
+              )
+            : null,
+          h('div', { class: 'net-alert-actions' }, retryBtn, inspectBtn)
+        )
+      );
+    }
+
+    if (nextDismissedCount !== lastDismissedAlertCount && shellMounted) {
+      renderTopbar();
+    }
   }
 
   function renderToasts() {
@@ -2136,6 +2324,11 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       txUrgent = false;
       txFormatText = null;
       cmdkClientsCache = null;
+      dismissedAlertIds.clear();
+      shownResolvedIds.clear();
+      retryingAlertIds.clear();
+      lastDismissedAlertCount = 0;
+      if (netAlertHost) clear(netAlertHost);
       closeLogoutConfirmModal();
       if (st.cmdkOpen) store.setCmdkOpen(false);
       if (otaProbeTimer) { clearTimeout(otaProbeTimer); otaProbeTimer = null; }
@@ -2171,6 +2364,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (wasUnmounted || changed.includes('drawer')) renderDrawer();
     if (wasUnmounted || changed.includes('modal')) renderModal();
     if (wasUnmounted || changed.includes('cmdkOpen')) renderCmdk();
+    if (wasUnmounted || changed.some((k) => ['networkAlerts', 'overview', 'viewMode'].includes(k))) renderNetworkAlerts();
     if (wasUnmounted || changed.includes('toasts')) renderToasts();
     if (wasUnmounted || changed.includes('route')) {
       renderActiveView(true);
@@ -2186,6 +2380,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     renderSidebar();
     renderTopbar();
     renderBanners();
+    renderNetworkAlerts();
     renderActiveView(true);
     probePasswordStatus();
     scheduleOtaProbe();

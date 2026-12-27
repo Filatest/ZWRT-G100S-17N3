@@ -113,7 +113,8 @@ class WoeLifecycleTests(unittest.TestCase):
                     'msta->woe_setup_wcid != msta->deflink.wcid.idx',
                     '!msta->deflink.woe_mld_secure', '!ls->woe_mld_secure',
                     'static int mt7996_mld5_vport(', '!mt7996_mld5_target(sta)',
-                    'sta->mlo && !mt7996_mld5_members(dev, vif, sta)',
+                    'vif->type != NL80211_IFTYPE_AP', 'hweight16(sta->valid_links) != (sta->mlo ? 2 : 1)',
+                    'sta->mlo && (!ieee80211_vif_is_mld(vif) ||', '!mt7996_mld5_members(dev, vif, sta)',
                     'band = msta->deflink.wcid.phy_idx', '(!band && (sta->mlo || !zte_mld2))',
                     'sta->valid_links != BIT(id)', '!ls->woe_ptk_ready',
                     'rcu_access_pointer(dev->mt76.wcid[ls->wcid.idx])',
@@ -152,7 +153,8 @@ class WoeLifecycleTests(unittest.TestCase):
 #define DISABLE_KEY 0
 struct device { struct { bool active; int wq; } mt76;
     struct { bool hw_init_done:1, hw_full_reset:1, restart:1; } recovery; int reset_work; };
-struct iface { bool mld; };
+enum { NL80211_IFTYPE_AP=1, NL80211_IFTYPE_STATION };
+struct iface { bool mld; int type, parent_vport; };
 struct keyconf { int flags; };
 struct sta_link { int woe_vport; bool woe_ptk_ready; };
 struct mt7996_sta { struct sta_link deflink; };
@@ -162,6 +164,7 @@ static void queue_work(int wq, int *work) { (void)wq; (void)work; queued++; }
 static int mt7996_zte_woe_sta_update(struct device *dev, struct iface *vif,
                                       struct peer *sta, bool valid) {
     struct sta_link *link = &sta->drv_priv->deflink;
+    bool child_vport = link->woe_vport != vif->parent_vport;
     assert(!valid);
     @ON_ERROR@
     link->woe_vport = 0;
@@ -174,7 +177,7 @@ static int key_change(struct device *dev, struct iface *vif, struct peer *sta,
 }
 int main(void) {
     struct device dev = {.mt76.active=true, .recovery.hw_init_done=true};
-    struct iface vif = {.mld=true};
+    struct iface vif = {.mld=true,.type=NL80211_IFTYPE_AP,.parent_vport=17};
     struct keyconf key = {IEEE80211_KEY_FLAG_PAIRWISE};
     struct mt7996_sta entry = {{16, true}};
     struct peer sta = {false, &entry};
@@ -195,8 +198,15 @@ int main(void) {
     assert(entry.deflink.woe_ptk_ready && queued==1);
     sta.mlo=false;
     vif.mld=false;
+    vif.type=NL80211_IFTYPE_STATION;
     assert(!key_change(&dev,&vif,&sta,&key,SET_KEY));
     assert(entry.deflink.woe_ptk_ready && queued==1);
+    /* Legacy APs need the same rekey barrier as APs on MLD links. */
+    vif.type=NL80211_IFTYPE_AP;
+    assert(key_change(&dev,&vif,&sta,&key,SET_KEY)==-EBUSY);
+    assert(!entry.deflink.woe_ptk_ready && queued==2);
+    vif.parent_vport=16;
+    assert(key_change(&dev,&vif,&sta,&key,SET_KEY)==-EBUSY && queued==2);
 }
 '''.replace('@ON_ERROR@', on_error).replace('@GUARD@', guard)
         with tempfile.TemporaryDirectory() as tmp:

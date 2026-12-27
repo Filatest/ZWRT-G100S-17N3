@@ -29,10 +29,10 @@ class Mac80211(unittest.TestCase):
         patch, = SUBSYS.glob('701-*.patch')
         post = '\n'.join(line[1:] for line in patch.read_text().splitlines()
                          if line.startswith((' ', '+')) and not line.startswith('+++'))
-        # Run the actual initializers and branches; omit unrelated BSS, signal,
+        # Run the actual initializers and branches; omit unrelated BSS,
         # traffic and per-TID accounting that isn't in the patch.
         start = post[post.index('static bool\n'):post.index('for_each_valid_link')]
-        idle = post[post.index('/* Track inactivity'):post.index('if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_BSS_PARAM)')]
+        idle = post[post.index('/* Update MLO signal, signal_avg'):post.index('if (link_sinfo->filled & BIT_ULL(NL80211_STA_INFO_BSS_PARAM)')]
         rates = post[post.index('/* Compare against'):post.index('init++;')]
         compile_run(r"""
 #include <assert.h>
@@ -42,15 +42,18 @@ class Mac80211(unittest.TestCase):
 typedef uint64_t u64;
 #define BIT_ULL(x) (1ULL << (x))
 enum {NL80211_STA_INFO_INACTIVE_TIME=1,NL80211_STA_INFO_TX_BITRATE,
-      NL80211_STA_INFO_RX_BITRATE,NL80211_STA_INFO_TX_DURATION=33,NL80211_STA_INFO_RX_DURATION};
+      NL80211_STA_INFO_RX_BITRATE,NL80211_STA_INFO_SIGNAL,NL80211_STA_INFO_SIGNAL_AVG,
+      NL80211_STA_INFO_TX_DURATION=33,NL80211_STA_INFO_RX_DURATION};
 #define RX BIT_ULL(NL80211_STA_INFO_RX_BITRATE)
 #define TX BIT_ULL(NL80211_STA_INFO_TX_BITRATE)
 #define IDLE BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME)
 #define TXTIME BIT_ULL(NL80211_STA_INFO_TX_DURATION)
 #define RXTIME BIT_ULL(NL80211_STA_INFO_RX_DURATION)
-#define FIELDS u64 filled, tx_duration, rx_duration; unsigned inactive_time,txrate,rxrate
+#define SIGNAL BIT_ULL(NL80211_STA_INFO_SIGNAL)
+#define AVG BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG)
+#define FIELDS u64 filled, tx_duration, rx_duration; unsigned inactive_time,txrate,rxrate; int signal,signal_avg
 struct link_station_info { FIELDS; };
-struct station_info { FIELDS; int signal; struct link_station_info *links[3]; };
+struct station_info { FIELDS; struct link_station_info *links[3]; };
 @START@
     (void)init;
     for (link_id=0; link_id<3; link_id++) {
@@ -70,6 +73,18 @@ int main(void)
     cfg80211_sta_set_mld_sinfo(&out);
     assert(out.txrate==12009 && out.rxrate==9608 && out.inactive_time==40);
     assert(out.tx_duration==7541612 && out.rx_duration==9 && out.filled==a.filled);
+
+    /* Discard stale aggregates; even weak per-link samples below -99 are valid. */
+    out.filled |= SIGNAL | AVG;
+    out.signal = out.signal_avg = -1;
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert(!(out.filled & (SIGNAL | AVG)));
+    a.filled |= SIGNAL | AVG; a.signal = -110; a.signal_avg = -101;
+    b.filled |= SIGNAL | AVG; b.signal = -105; b.signal_avg = -108;
+    cfg80211_sta_set_mld_sinfo(&out);
+    assert((out.filled & (SIGNAL | AVG)) == (SIGNAL | AVG));
+    assert(out.signal == -105 && out.signal_avg == -101);
+    a.filled &= ~(SIGNAL | AVG); b.filled &= ~(SIGNAL | AVG);
 
     /* Not a max-rate rule. Keep a valid rate if the busiest link lacks it. */
     a.inactive_time=1;

@@ -51,6 +51,7 @@ const CANONICAL_EVENTS = [
   'tx.state',
   'task.progress',
   'blackbox.event',
+  'network.alert',
   'lab.progress',
   'auth.revoked',
   'stream.hello',
@@ -275,6 +276,7 @@ export function createSseClient({
           'traffic_history',
           'live_apps',
           'live_apps_warming',
+          'network_alerts',
           'memory',
           'npu',
           'wan',
@@ -297,6 +299,18 @@ export function createSseClient({
         }
         return { overview: nextOv };
       });
+    } else if (eventName === 'network.alert' && payload) {
+      if (Array.isArray(payload.network_alerts)) {
+        store?.setNetworkAlerts?.(payload.network_alerts);
+      } else if (Array.isArray(payload)) {
+        store?.setNetworkAlerts?.(payload);
+      } else if (payload.id) {
+        const cur = Array.isArray(store?.getState?.()?.networkAlerts) ? store.getState().networkAlerts : [];
+        const merged = [...cur.filter((a) => a.id !== payload.id && a.source !== payload.source), payload];
+        store?.setNetworkAlerts?.(merged);
+      }
+    } else if (eventName === 'proxy.delta' && payload && Array.isArray(payload.network_alerts)) {
+      store?.setNetworkAlerts?.(payload.network_alerts);
     } else if (eventName === 'clients.delta' && payload) {
       const list = Array.isArray(payload)
         ? payload

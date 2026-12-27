@@ -151,7 +151,7 @@ new file mode 100644
  static bool enable_hooks __read_mostly;
  MODULE_PARM_DESC(enable_hooks, "Always enable conntrack hooks");
  module_param(enable_hooks, bool, 0000);
-@@ -344,6 +350,13 @@ static int ct_seq_show(struct seq_file *s, void *v)
+@@ -347,6 +353,13 @@ static int ct_seq_show(struct seq_file *s, void *v)
  
  	print_tuple(s, &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple,
  		    l4proto);
@@ -165,7 +165,7 @@ new file mode 100644
  
  	ct_show_zone(s, ct, NF_CT_ZONE_DIR_ORIG);
  
-@@ -374,6 +387,10 @@ static int ct_seq_show(struct seq_file *s, void *v)
+@@ -377,6 +390,10 @@ static int ct_seq_show(struct seq_file *s, void *v)
  #if defined(CONFIG_NF_CONNTRACK_MARK)
  	seq_printf(s, "mark=%u ", READ_ONCE(ct->mark));
  #endif

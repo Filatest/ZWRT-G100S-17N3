@@ -20,7 +20,7 @@ from ferro_test_bin import parse_uci_file, run_applet
 class G100Dataplane(unittest.TestCase):
     def test_non_cma_memory_and_manual_override(self):
         # Wave 1 ferro-migrate S04 sizes ZRAM from non-CMA RAM and S07 writes unified
-        # 32768/16384 conntrack sysctl while strictly preserving manual user overrides.
+        # 16384/8192 conntrack sysctl while strictly preserving manual user overrides.
         for mem, cma, zram_mb in [(204800, 0, "192"), (900000, 100000, "256"), (1800000, 100000, "512")]:
             with self.subTest(mem=mem, cma=cma), TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -41,8 +41,10 @@ class G100Dataplane(unittest.TestCase):
                 self.assertEqual(sys_cfg["zram_size_mb"], zram_mb)
                 self.assertEqual(sys_cfg["zram_comp_algo"], "lz4")
                 dst = root / "etc/sysctl.d/96-g100-conntrack.conf"
-                self.assertIn("net.netfilter.nf_conntrack_max=32768\n", dst.read_text())
-                self.assertIn("net.netfilter.nf_conntrack_buckets=16384\n", dst.read_text())
+                self.assertEqual(
+                    [line for line in dst.read_text().splitlines() if not line.startswith("#")],
+                    ["net.netfilter.nf_conntrack_buckets=8192", "net.netfilter.nf_conntrack_max=16384"],
+                )
 
         # Manual user override in 96-g100-conntrack.conf is never overwritten by ferro-migrate
         with TemporaryDirectory() as tmp:

@@ -80,7 +80,7 @@ domains:
         collapsible_group: core
       - route: traffic/qos
         title: "智能流控、NPU 8 队列与精准限速"
-        api_prefixes: ["/api/v2/traffic/qos", "/api/v2/traffic/limits"]
+        api_prefixes: ["/api/v2/traffic/qos", "/api/v2/traffic/npu", "/api/v2/traffic/limits"]
         stage: alpha
         collapsible_group: core
       - route: traffic/lowlat

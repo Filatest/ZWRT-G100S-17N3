@@ -142,7 +142,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.end_obj();
 
     // 3. Memory & zRAM
-    let (mtot, mavail, mused, mfree, mbuf, mcache, mslab, mpct, ztot, zused) =
+    let (mtot, mavail, mused, mfree, mbuf, mcache, mslab, mpct, ztot, zused, active) =
         read_memory_info(snap.as_ref());
     w.key_obj("memory");
     w.kv_u64("total_kb", mtot as u64);
@@ -153,6 +153,10 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.kv_u64("buffers_kb", mbuf as u64);
     w.kv_u64("cached_kb", mcache as u64);
     w.kv_u64("slab_kb", mslab as u64);
+    match active {
+        Some(kb) => w.kv_u64("active_kb", u64::from(kb)),
+        None => w.kv_null("active_kb"),
+    }
     w.kv_u64("used_pct", mpct as u64);
     w.kv_u64("zram_total_kb", ztot as u64);
     w.kv_u64("zram_used_kb", zused as u64);
@@ -1241,6 +1245,7 @@ struct WoeEngineInfo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SecEngineInfo {
     present: bool,
+    has_counters: bool,
     active: bool,
     hw_packets: u64,
     hw_errors: u64,
@@ -1483,7 +1488,8 @@ fn read_wifi_woe_info(sysroot: Option<&Path>) -> WifiWoeInfo {
     }
 }
 
-fn parse_sec_stats_text(text: &str) -> (bool, u64, u64) {
+fn parse_sec_stats_text(text: &str) -> (bool, u64, u64, bool) {
+    let mut has_counters = false;
     let ipsec = ferro_ipsec::status::parse_zx279133_ipsec_stats(text);
     let mut hw_packets = ipsec.hw_packets;
     let mut hw_errors = ipsec.hw_errors;
@@ -1502,10 +1508,11 @@ fn parse_sec_stats_text(text: &str) -> (bool, u64, u64) {
         if let Some(rest) = line.strip_prefix("cdev_crypto") {
             in_alg_table = false;
             if let Some((_, val)) = rest.split_once(':') {
-                hw_packets =
-                    hw_packets.saturating_add(parse_after_token_u64(val, "ops=").unwrap_or(0));
-                hw_errors =
-                    hw_errors.saturating_add(parse_after_token_u64(val, "err=").unwrap_or(0));
+                let ops = parse_after_token_u64(val, "ops=");
+                let err = parse_after_token_u64(val, "err=");
+                has_counters |= ops.is_some() && err.is_some();
+                hw_packets = hw_packets.saturating_add(ops.unwrap_or(0));
+                hw_errors = hw_errors.saturating_add(err.unwrap_or(0));
             }
             continue;
         }
@@ -1515,7 +1522,7 @@ fn parse_sec_stats_text(text: &str) -> (bool, u64, u64) {
                 continue;
             }
             let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-            if parts.len() >= 6 && parts[0] != "rfc4106(gcm(aes))" {
+            if parts.len() >= 6 {
                 if let (Ok(_enq), Ok(cmp), Ok(_bytes), Ok(err), Ok(_fbk)) = (
                     parts[1].parse::<u64>(),
                     parts[2].parse::<u64>(),
@@ -1523,14 +1530,18 @@ fn parse_sec_stats_text(text: &str) -> (bool, u64, u64) {
                     parts[4].parse::<u64>(),
                     parts[5].parse::<u64>(),
                 ) {
-                    hw_packets = hw_packets.saturating_add(cmp);
-                    hw_errors = hw_errors.saturating_add(err);
+                    has_counters = true;
+                    // RFC4106 is counted by the shared IPsec parser above.
+                    if parts[0] != "rfc4106(gcm(aes))" {
+                        hw_packets = hw_packets.saturating_add(cmp);
+                        hw_errors = hw_errors.saturating_add(err);
+                    }
                 }
             }
         }
     }
 
-    (ipsec.hw_enabled, hw_packets, hw_errors)
+    (ipsec.hw_enabled, hw_packets, hw_errors, has_counters || hw_packets > 0 || hw_errors > 0)
 }
 
 fn xfrm_tunnel_is_up(sysroot: Option<&Path>) -> bool {
@@ -1565,17 +1576,48 @@ fn read_sec_engine_info(sysroot: Option<&Path>) -> SecEngineInfo {
     if !present {
         return SecEngineInfo::default();
     }
-    let (hw_enabled, hw_packets, hw_errors) = stats_text
+    let (hw_enabled, hw_packets, hw_errors, has_counters) = stats_text
         .as_deref()
         .map(parse_sec_stats_text)
-        .unwrap_or((false, 0, 0));
+        .unwrap_or_default();
     let active = hw_packets > 0 || (hw_enabled && xfrm_tunnel_is_up(sysroot));
     SecEngineInfo {
         present,
+        has_counters,
         active,
         hw_packets,
         hw_errors,
     }
+}
+
+/// Same O(1) sources as the dashboard. Do not substitute hardware limits or
+/// zero activity when sysfs/debugfs is unavailable.
+pub(crate) fn write_npu_summary(w: &mut JsonWriter, sysroot: Option<&Path>) {
+    let offload = read_offload_summary_info(sysroot);
+    let ft = read_flowtable_summary_with_fallback(sysroot, None);
+    let sec = read_sec_engine_info(sysroot);
+    match offload.ready {
+        Some(v) => w.kv_bool("zcam_ready", v),
+        None => w.kv_null("zcam_ready"),
+    }
+    for (key, count) in [
+        ("zcam_used", offload.zcam_used),
+        ("zcam_capacity", offload.zcam_capacity),
+        ("bttl_hw_packets", sec.has_counters.then_some(sec.hw_packets)),
+        ("bttl_hw_errors", sec.has_counters.then_some(sec.hw_errors)),
+    ] {
+        match count {
+            Some(v) => w.kv_u64(key, v),
+            None => w.kv_null(key),
+        }
+    }
+    w.kv_bool("flowtable_present", ft.present);
+    w.kv_bool("flowtable_warming", ft.warming);
+    w.kv_u64("flowtable_hw", ft.flowtable_hw);
+    w.kv_u64("flowtable_total", ft.flowtable_total);
+    w.kv_u64("flowtable_hw_pct", u64::from(ft.flowtable_hw_pct));
+    w.kv_bool("bttl_present", sec.present);
+    w.kv_bool("bttl_active", sec.active);
 }
 
 #[allow(clippy::too_many_arguments)]

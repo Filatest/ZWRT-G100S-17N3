@@ -221,6 +221,7 @@ fn render_ipsec_uci_for_cfg(root: &Path, cfg: &IpsecGwConfig) -> Result<String, 
         "force_overseas_ipv4",
         if cfg.force_overseas_ipv4 { "1" } else { "0" },
     );
+    pkg.set(&spec, "encap", if cfg.encap { "1" } else { "0" });
     if cfg.wan_iface.is_empty() {
         pkg.delete_option(&spec, "wan_iface");
         pkg.delete_option(&spec, "wan_dev");
@@ -255,6 +256,27 @@ fn cleanup_stale_managed_swanctl_only(sysroot: Option<&Path>, cfg: &IpsecGwConfi
     }
 }
 
+/// Collect unified tunnel & transparent-proxy alerts (100% zero-fork filesystem/proc read)
+/// shared verbatim by `GET /api/overview`, `GET /api/security/ipsec-gw`, and SSE.
+pub(crate) fn collect_network_alerts(sysroot: Option<&Path>) -> Vec<JsonValue> {
+    let root = root_path(sysroot);
+    let mut alerts = Vec::new();
+    if resolve_in_sysroot(sysroot, "/etc/ipsec-gw/enabled").exists() {
+        if let Some(alert) = ferro_ipsec::status::load_tunnel_alert(root) {
+            if alert.is_visible_at(ferro_ipsec::status::unix_now_sec()) {
+                alerts.push(alert.to_network_alert_json());
+            }
+        }
+    }
+    alerts.extend(crate::app_store::collect_proxy_network_alerts(sysroot));
+    alerts
+}
+
+/// Serialize `collect_network_alerts(sysroot)` as a JSON array string.
+pub(crate) fn collect_network_alerts_json(sysroot: Option<&Path>) -> String {
+    JsonValue::Array(collect_network_alerts(sysroot)).to_json_string()
+}
+
 fn collect_ipsec_gw_json(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
@@ -273,9 +295,46 @@ fn collect_ipsec_gw_json(
         ),
     ];
 
+    let mut enabled_flag = false;
+    let mut live_blackhole = false;
+    let mut live_encap = "unknown".to_string();
+    let mut live_in_pkts = 0u64;
+    let mut live_out_pkts = 0u64;
+
     if let Ok(JsonValue::Object(status_pairs)) = ferro_ipsec::cmd_status_json(root) {
+        for (k, v) in &status_pairs {
+            match k.as_str() {
+                "enabled" => enabled_flag = v.as_bool().unwrap_or(false),
+                "dataplane_blackhole" => live_blackhole = v.as_bool().unwrap_or(false),
+                "tunnel_encap_mode" => {
+                    if let Some(s) = v.as_str() {
+                        live_encap = s.to_string();
+                    }
+                }
+                "sa_in_packets" => live_in_pkts = v.as_u64().unwrap_or(0),
+                "sa_out_packets" => live_out_pkts = v.as_u64().unwrap_or(0),
+                _ => {}
+            }
+        }
         pairs.extend(status_pairs);
     }
+
+    let mut alerts = collect_network_alerts(sysroot);
+    if enabled_flag
+        && live_blackhole
+        && !alerts.iter().any(|a| a.get_str("source") == Some("ipsec_gw"))
+    {
+        let mut live_alert = ferro_ipsec::status::TunnelAlertState::degraded_blackhole(
+            ferro_ipsec::status::unix_now_sec(),
+            &live_encap,
+            live_in_pkts,
+            live_out_pkts,
+        );
+        live_alert.id = "ipsec-blackhole-live".to_string();
+        live_alert.state = "down".to_string();
+        alerts.insert(0, live_alert.to_network_alert_json());
+    }
+    pairs.push(("network_alerts".to_string(), JsonValue::Array(alerts)));
 
     if let Some(act) = extra_action {
         pairs.push(("action".to_string(), JsonValue::Str(act.to_string())));
@@ -851,6 +910,17 @@ pub fn handle_security_ipsec_gw_post(
         };
         cfg.force_overseas_ipv4 = b;
     }
+    if let Some(v) = parsed.get("encap") {
+        let Some(b) = json_bool_flex(v) else {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "invalid encap value",
+                request_id,
+            );
+        };
+        cfg.encap = b;
+    }
 
     let clear_psk = parsed
         .get("clear_psk")
@@ -1406,6 +1476,126 @@ table inet ipsec_gw {
         crate::infra::tx::rollback_tx(Some(&dir), None, None).unwrap();
         assert!(!tx_manifest.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encap_defaults_true_persists_explicitly_and_unified_network_alerts_schema() {
+        let dir = setup_sysroot("encap_alerts");
+        let board = BoardCapabilities::g100s_17n3();
+
+        // 1. Fresh/default GET reports encap=true, TUNNEL-in-UDP -> "udp", packet counters, and empty network_alerts
+        let g0 = handle_security_ipsec_gw_get(Some(&dir), &board);
+        assert_eq!(g0.status, 200);
+        let j0 = JsonValue::parse(&String::from_utf8_lossy(&g0.body)).unwrap();
+        assert_eq!(j0.get_bool("encap"), Some(true));
+        assert_eq!(j0.get_str("tunnel_encap_mode"), Some("udp"));
+        assert_eq!(j0.get_u64("sa_in_packets"), Some(141_219));
+        assert_eq!(j0.get_u64("sa_out_packets"), Some(330_873));
+        assert_eq!(j0.get_bool("dataplane_blackhole"), Some(false));
+        assert_eq!(j0.get_bool("failover_active"), Some(false));
+        assert!(j0.get("failover_reason").is_some_and(JsonValue::is_null));
+        assert_eq!(j0.get_array("network_alerts").map(|a| a.len()), Some(0));
+
+        // 2. POST save omitting encap persists explicit option encap '1' (default true) & preserves custom vps.conf
+        let p_default = handle_security_ipsec_gw_post(
+            &make_req(r#"{"action":"save","cn_dns":"223.5.5.5"}"#),
+            Some(&dir),
+            &board,
+            "ea1",
+        );
+        assert_eq!(p_default.status, 200);
+        let uci1 = fs::read_to_string(dir.join("etc/config/ipsec_gw")).unwrap();
+        assert!(uci1.contains("option encap '1'"), "{uci1}");
+
+        // 3. Explicit POST encap=false writes option encap '0'; subsequent POST omitting encap preserves false!
+        let p_off = handle_security_ipsec_gw_post(
+            &make_req(r#"{"action":"save","encap":false}"#),
+            Some(&dir),
+            &board,
+            "ea2",
+        );
+        assert_eq!(p_off.status, 200);
+        assert!(fs::read_to_string(dir.join("etc/config/ipsec_gw"))
+            .unwrap()
+            .contains("option encap '0'"));
+        let p_preserve = handle_security_ipsec_gw_post(
+            &make_req(r#"{"action":"save","cn_dns":"119.29.29.29"}"#),
+            Some(&dir),
+            &board,
+            "ea3",
+        );
+        assert_eq!(p_preserve.status, 200);
+        let jp = JsonValue::parse(&String::from_utf8_lossy(&p_preserve.body)).unwrap();
+        assert_eq!(jp.get_bool("encap"), Some(false));
+        assert_eq!(
+            fs::read_to_string(dir.join("etc/swanctl/conf.d/vps.conf")).unwrap(),
+            "# hand-tuned vps conf\n"
+        );
+
+        // 4. Persisted IPsec blackhole alert + dead enabled proxy emit unified network_alerts schema
+        fs::create_dir_all(dir.join("var/run/ferro")).unwrap();
+        fs::create_dir_all(dir.join("etc/ferro")).unwrap();
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::create_dir_all(dir.join("proc")).unwrap();
+        let now_sec = ferro_ipsec::status::unix_now_sec();
+        let alert = ferro_ipsec::status::TunnelAlertState::degraded_blackhole(
+            now_sec, "esp", 0, 2_584,
+        );
+        ferro_ipsec::status::save_tunnel_alert(&dir, &alert).unwrap();
+        fs::write(dir.join("usr/bin/mihomo"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            dir.join("etc/ferro/proxy-mihomo.json"),
+            r#"{"enabled":true,"mode":"tproxy"}"#,
+        )
+        .unwrap();
+
+        let g_alert = handle_security_ipsec_gw_get(Some(&dir), &board);
+        assert_eq!(g_alert.status, 200);
+        let ja = JsonValue::parse(&String::from_utf8_lossy(&g_alert.body)).unwrap();
+        assert_eq!(ja.get_bool("dataplane_blackhole"), Some(true));
+        assert_eq!(ja.get_bool("failover_active"), Some(true));
+        assert!(ja.get_str("failover_reason").is_some_and(|s| !s.is_empty()));
+        let alerts = ja.get_array("network_alerts").expect("network_alerts array");
+        assert_eq!(alerts.len(), 2, "expected ipsec_gw + proxy alerts: {:?}", alerts);
+
+        let a_ipsec = &alerts[0];
+        assert_eq!(a_ipsec.get_str("source"), Some("ipsec_gw"));
+        assert_eq!(a_ipsec.get_str("severity"), Some("error"));
+        assert_eq!(a_ipsec.get_str("state"), Some("degraded_bypass"));
+        assert_eq!(a_ipsec.get_str("action_label"), Some("检查 IPsec 设置"));
+        assert_eq!(a_ipsec.get_str("action_route"), Some("#security/ipsec-gw"));
+        assert_eq!(a_ipsec.get_bool("can_retry"), Some(true));
+        assert_eq!(a_ipsec.get_str("tunnel_encap"), Some("esp"));
+        assert_eq!(a_ipsec.get_u64("in_packets"), Some(0));
+        assert_eq!(a_ipsec.get_u64("out_packets"), Some(2_584));
+
+        let a_proxy = &alerts[1];
+        assert_eq!(a_proxy.get_str("source"), Some("proxy"));
+        assert_eq!(a_proxy.get_str("severity"), Some("error"));
+        assert_eq!(a_proxy.get_str("state"), Some("down"));
+        assert_eq!(a_proxy.get_str("action_route"), Some("#security/proxy"));
+        assert_eq!(a_proxy.get_bool("can_retry"), Some(true));
+
+        // 5. Recovery alert emits severity="resolved", state="recovered", failover_active=false
+        let rec = ferro_ipsec::status::TunnelAlertState::recovered(
+            now_sec.saturating_sub(30),
+            now_sec,
+            "udp",
+            120,
+            150,
+        );
+        ferro_ipsec::status::save_tunnel_alert(&dir, &rec).unwrap();
+        let g_rec = handle_security_ipsec_gw_get(Some(&dir), &board);
+        let jr = JsonValue::parse(&String::from_utf8_lossy(&g_rec.body)).unwrap();
+        assert_eq!(jr.get_bool("failover_active"), Some(false));
+        assert!(jr.get("failover_reason").is_some_and(JsonValue::is_null));
+        let rec_alerts = jr.get_array("network_alerts").unwrap();
+        assert_eq!(rec_alerts[0].get_str("severity"), Some("resolved"));
+        assert_eq!(rec_alerts[0].get_str("state"), Some("recovered"));
+        assert_eq!(rec_alerts[0].get_bool("can_retry"), Some(false));
+
+        let _ = crate::infra::tx::rollback_tx(Some(&dir), None, None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

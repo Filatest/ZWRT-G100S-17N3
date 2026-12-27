@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.0 System Settings: General, Processor & Logging, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
+// FerroOS 6.1.1 System Settings: General, Processor & Logging, Firmware Partitions & OTA, Services & Cron, Graded Logs, Backup & Change Ledger
 
 import {
   h,
@@ -22,6 +22,7 @@ import {
   renderStatTile as S,
 } from '../../lib/ui-kit.js';
 import { renderBrandLogoSvg } from '../../lib/icons.js';
+import { renderBespokeSvg } from '../../lib/bespoke-svgs.js';
 import { normalizeTxPayload, formatTxDomains } from '../../lib/api.js';
 import { renderSetupWizardView } from './setup.js';
 import { renderAppStoreTab } from './app-store.js';
@@ -458,12 +459,14 @@ function panelLedSwitch(ctx, initial) {
   let enabled = initial;
   let busy = false;
   const status = h('span', { 'aria-live': 'polite' });
+  const icon = renderBespokeSvg('led-panel-toggle', { width: 18, style: { '--fo-link': initial ? 'var(--ok)' : 'var(--ink-4)' } });
   const input = h('input', { type: 'checkbox', class: 'apple-switch', role: 'switch', 'aria-label': '面板指示灯', disabled: isRo(ctx) });
   const paint = (next) => {
     if (busy || typeof next !== 'boolean') return;
     enabled = next;
     input.checked = enabled;
     status.textContent = enabled ? '开启' : '已熄灯';
+    icon.style?.setProperty?.('--fo-link', enabled ? 'var(--ok)' : 'var(--ink-4)');
   };
   paint(initial);
   input.addEventListener('change', async () => {
@@ -484,7 +487,7 @@ function panelLedSwitch(ctx, initial) {
       paint(enabled);
     }
   });
-  return { el: swRow('面板指示灯', status, input), paint };
+  return { el: swRow(h('span', { class: 'bespoke-title-row' }, icon, '面板指示灯'), status, input), paint };
 }
 
 function genCard(ctx, g, genErr, ota, reload, ledRow, onSaved) {

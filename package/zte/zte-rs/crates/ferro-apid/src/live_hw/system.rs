@@ -326,7 +326,14 @@ pub(super) fn parse_zram_mm_stat(line: &str) -> Option<(u64, u64, u64, u64, u64)
     Some((original, compressed, physical, peak, saved))
 }
 
-pub(super) fn read_memory_info(snap: Option<&zte_pon_shm>) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32) {
+// Active pages and cached pages can overlap. Do not infer Active from the
+// other counters; collect it during the existing meminfo pass.
+fn active_kb(line: &str) -> Option<u32> {
+    line.strip_prefix("Active:")?.split_ascii_whitespace().next()?.parse().ok()
+}
+
+pub(super) fn read_memory_info(snap: Option<&zte_pon_shm>) -> (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, Option<u32>) {
+    let mut active = None;
     let (mut total, mut free, mut avail, mut buffers, mut cached, mut slab) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     let mut got_avail = false;
     if let Ok(text) = fs::read_to_string("/proc/meminfo") {
@@ -350,6 +357,8 @@ pub(super) fn read_memory_info(snap: Option<&zte_pon_shm>) -> (u32, u32, u32, u3
                 cached = parse_first(r);
             } else if let Some(r) = line.strip_prefix("Slab:") {
                 slab = parse_first(r);
+            } else if let Some(kb) = active_kb(line) {
+                active = Some(kb);
             }
         }
     }
@@ -386,7 +395,7 @@ pub(super) fn read_memory_info(snap: Option<&zte_pon_shm>) -> (u32, u32, u32, u3
         zused = s.sys_zram_used_kb;
     }
 
-    (total, avail, used, free, buffers, cached, slab, used_pct, ztot, zused)
+    (total, avail, used, free, buffers, cached, slab, used_pct, ztot, zused, active)
 }
 
 fn unescape_mount_path(src: &str) -> String {
@@ -444,6 +453,15 @@ pub(super) fn read_usb_mount() -> (bool, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_kernel_active_counter_is_a_total() {
+        assert_eq!(active_kb("Active:         64008 kB"), Some(64008));
+        assert_eq!(active_kb("Active: 0 kB"), Some(0));
+        assert_eq!(active_kb("Active(file): 123 kB"), None);
+        assert_eq!(active_kb("Inactive: 123 kB"), None);
+        assert_eq!(active_kb("Active: unknown"), None);
+    }
 
     #[test]
     fn home_cpu_delta_zram_and_balanced_json_extractor() {

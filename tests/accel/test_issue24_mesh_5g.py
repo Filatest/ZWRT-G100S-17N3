@@ -448,27 +448,15 @@ console.log(JSON.stringify({
     def test_05_hostapd_807_patch_applies_zero_fuzz_and_blocks_probe_storm_in_c(self):
         self.assertTrue(PATCH_807.is_file(), f"missing {PATCH_807}")
         p600 = HOSTAPD_PATCHES / "600-ubus_support.patch"
-        p806 = HOSTAPD_PATCHES / "806-mld-prefer-5ghz.patch"
+        self.assertFalse((HOSTAPD_PATCHES / "806-mld-prefer-5ghz.patch").exists())
 
         with tempfile.TemporaryDirectory(prefix="issue24-hostapd-") as tmp:
             t = Path(tmp)
             beacon = t / "src/ap/beacon.c"
             beacon.parent.mkdir(parents=True)
 
-            # Reconstruct exact upstream beacon.c lines anchored to 600 + 806 + 807
-            lines = [f"/* pad {i} */\n" for i in range(1, 1336)]
-            # L1336..1341: anchor for 806 hunk 1
-            lines.extend([
-                "\n",
-                "\n",
-                "#ifdef CONFIG_IEEE80211BE\n",
-                "static bool parse_ml_probe_req(const struct ieee80211_eht_ml *ml, size_t ml_len,\n",
-                "\t\t\t       int *mld_id, u16 *links)\n",
-                "{\n",
-            ])
-            while len(lines) < 1440:
-                lines.append(f"/* pad {len(lines) + 1} */\n")
-            # L1441..1447: anchor for 600 hunk 1 + 806 hunk 2
+            # Probe steering was retired; 807 now follows 600 directly.
+            lines = [f"/* pad {i} */\n" for i in range(1, 1441)]
             lines.extend([
                 "#ifdef CONFIG_IEEE80211BE\n",
                 "\tint mld_id;\n",
@@ -490,23 +478,9 @@ console.log(JSON.stringify({
                 "\t * with AP configuration */\n",
                 "\n",
             ])
-            while len(lines) < 1687:
-                lines.append(f"/* pad {len(lines) + 1} */\n")
-            # L1688..1708: anchor for 806 hunk 3 (offset +12 after 600 => L1700)
-            lines.extend([
-                "\tos_memset(&params, 0, sizeof(params));\n",
-                "\n",
-                "#ifdef CONFIG_IEEE80211BE\n",
-                "\tif (hapd->conf->mld_ap && elems.probe_req_mle &&\n",
-                "\t    parse_ml_probe_req((struct ieee80211_eht_ml *) elems.probe_req_mle,\n",
-                "\t\t\t       elems.probe_req_mle_len, &mld_id, &links)) {\n",
-                "\t\thostapd_fill_probe_resp_ml_params(hapd, &params, mgmt,\n",
-                "\t\t\t\t\t\t  mld_id, links);\n",
-                "\t}\n",
-            ])
             beacon.write_text("".join(lines), encoding="utf-8")
 
-            # Extract only the src/ap/beacon.c sections from 600 and 806
+            # Extract only the src/ap/beacon.c sections from the multi-file 600 patch
             def extract_beacon_diff(patch_path: Path, out_name: str) -> Path:
                 raw = patch_path.read_text(encoding="utf-8")
                 start = raw.index("--- a/src/ap/beacon.c")
@@ -518,21 +492,23 @@ console.log(JSON.stringify({
                 return out_p
 
             p600_b = extract_beacon_diff(p600, "600_beacon.patch")
-            p806_b = extract_beacon_diff(p806, "806_beacon.patch")
 
-            for label, pp in [("600", p600_b), ("806", p806_b), ("807", PATCH_807)]:
+            for label, pp in [("600", p600_b), ("807", PATCH_807)]:
                 r = subprocess.run(
-                    ["patch", "-p1", "--fuzz=0", "-i", str(pp)],
+                    ["patch", "-p1", "-f", "-F", "0", "-i", str(pp)],
                     cwd=t,
                     capture_output=True,
                     text=True,
                 )
                 self.assertEqual(r.returncode, 0, f"patch {label} failed: {r.stdout}\n{r.stderr}")
+                self.assertNotRegex((r.stdout + r.stderr).lower(), r"offset|fuzz")
 
             patched_text = beacon.read_text(encoding="utf-8")
             self.assertIn("if (!hapd->started || !hapd->beacon_set_done)\n\t\treturn;\n", patched_text)
 
-            # Extract the exact patched guard and compile+execute with cc -Wall -Wextra -Werror
+            # Compile the actual guard, not a copy of its expected behavior.
+            begin = patched_text.index("if (!hapd->started")
+            end = patched_text.index("/* pad", begin)
             c_src = r"""
 #include <stdio.h>
 #include <stdbool.h>
@@ -544,11 +520,7 @@ struct hostapd_data {
 };
 static int send_mlme_calls = 0;
 static void test_handle_probe_req(struct hostapd_data *hapd, int ssi_signal) {
-    if (!hapd->started || !hapd->beacon_set_done)
-        return;
-    if (hapd->iconf->rssi_ignore_probe_request && ssi_signal &&
-        ssi_signal < hapd->iconf->rssi_ignore_probe_request)
-        return;
+    @PROBE_GUARD@
     send_mlme_calls++;
 }
 int main(void) {
@@ -567,6 +539,7 @@ int main(void) {
     return 0;
 }
 """
+            c_src = c_src.replace("@PROBE_GUARD@", patched_text[begin:end])
             exe = t / "test_probe_guard"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],

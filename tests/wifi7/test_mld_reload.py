@@ -50,7 +50,12 @@ assert(length(notices) == 1);
         subprocess.run([UCODE, "-cdynlink=common,dynlink=fs", "-o", "/dev/null", AP], check=True)
         # Only imports and I/O are mocked. Enter via the registered ubus handlers.
         src = AP.read_text()
-        prog = """
+        common = (WIFI / "files/usr/share/hostap/common.uc").read_text()
+        start = common.index("function txpower_min(")
+        limiter = common[start:common.index("\n}", start) + 2]
+        prog = limiter + """
+let powers = [];
+function wdev_set_txpower(name, limit) { push(powers, [name, limit]); }
 let events = [];
 let api;
 let libubus = {
@@ -84,9 +89,13 @@ function setup() {
 }
 function down(r) { api.config_set.call({ args: { phy: "phy0", radio: r, config: "" } }); }
 setup();
+hostapd.data.config["phy0.0"].txpower = 19;
+hostapd.data.config["phy0.1"].txpower = 14;
 callbacks.bss_create("phy0.0", "shared");
 callbacks.bss_create("phy0.1", "shared");
 assert(!length(events));
+assert(length(powers) == 2);
+for (let p in powers) assert(p[0] == "shared" && p[1] == 14);
 callbacks.bss_create("phy0.1", "ordinary");
 assert(join(",", events) == "mask:2");
 events = [];

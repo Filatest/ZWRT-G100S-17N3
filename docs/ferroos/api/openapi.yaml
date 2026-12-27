@@ -1543,6 +1543,55 @@ paths:
     get:
       summary: "Multi-WAN weights, source/port/domain nftset routing rules, meta mark ownership"
       responses: {"200": {description: "OK"}}
+  /api/v2/traffic/npu:
+    get:
+      summary: "Software tunnel settings and read-only hardware counters"
+      description: "FLOW_OP is a read-only capability probe. Null means unknown. XFRM is a software flowtable setting, not evidence of a hardware hit."
+      responses:
+        "200":
+          description: "Current settings and counters"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configuration_available: {type: boolean}
+                  flow_offloading: {type: boolean}
+                  flow_offloading_tunnels: {type: boolean}
+                  flow_offloading_xfrm: {type: boolean, default: false}
+                  flow_op_available: {type: [boolean, "null"]}
+                  flowtable_present: {type: boolean}
+                  flowtable_warming: {type: boolean}
+                  flowtable_total: {type: integer, minimum: 0}
+                  flowtable_hw: {type: integer, minimum: 0}
+                  flowtable_hw_pct: {type: integer, minimum: 0, maximum: 100}
+                  zcam_ready: {type: [boolean, "null"]}
+                  zcam_capacity: {type: [integer, "null"]}
+                  zcam_used: {type: [integer, "null"]}
+                  bttl_present: {type: boolean}
+                  bttl_active: {type: boolean}
+                  bttl_hw_packets: {type: [integer, "null"]}
+                  bttl_hw_errors: {type: [integer, "null"]}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Change only IPsec XFRM software flow offload, with timed confirmation"
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [flow_offloading_xfrm]
+              properties:
+                flow_offloading_xfrm: {type: boolean}
+      responses:
+        "200": {description: "Pending confirmation; retain the transaction ID for confirmation or rollback"}
+        "409": {description: "Software offload or tunnel membership disabled, concurrent edit, or transaction conflict"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/traffic/qos:
     get:
       summary: "NPU TM 8 queues (Q0 highest -> Q7 lowest), strict_q0, TCP congestion control (BBR/Cubic/Reno), ZOAF v2, autorate"
@@ -1989,6 +2038,13 @@ paths:
         default: {$ref: "#/components/responses/ErrorResponse"}
     post:
       summary: "Update Dnsmasq upstream, Hosts, or cache policy"
+      description: >-
+        For action update_dns, optimistic_cache is a strict optional boolean
+        (default false). True permits cached answers up to 60 seconds past
+        expiry, with refresh in the background. This does not prefetch new
+        names. A cache-only edit preserves existing upstream policy.
+        cachesize accepts a decimal string or integer from 0 to 100000;
+        enabling requires a nonzero cache and DNSSEC requires at least 150.
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
         - $ref: "#/components/parameters/ViewMode"
@@ -2310,6 +2366,36 @@ paths:
     get:
       summary: "D3 cgroup v2 quota (64 MiB cap) and Compute Fabric status"
       responses: {"200": {description: "OK"}}
+  /api/v2/system/app-config:
+    get:
+      summary: "Read one application configuration or the installed application list"
+      parameters:
+        - {name: app, in: query, required: true, schema: {type: string}}
+      responses:
+        "200": {description: "Proxy settings include direct_offload (off by default), direct_cidrs_v4 and direct_cidrs_v6"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
+    post:
+      summary: "Save application settings or control the selected service"
+      description: "In TPROXY mode the optional direct networks add to the local domestic address database. Prefix zero and mixed address families are invalid. Omitted fields are preserved."
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/ViewMode"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app, action]
+              properties:
+                app: {type: string}
+                action: {type: string}
+                direct_offload: {type: boolean}
+                direct_cidrs_v4: {type: array, maxItems: 4096, items: {type: string}}
+                direct_cidrs_v6: {type: array, maxItems: 4096, items: {type: string}}
+      responses:
+        "200": {description: "Configuration receipt; transparent activation requires timed confirmation"}
+        default: {$ref: "#/components/responses/ErrorResponse"}
   /api/v2/system/packages:
     get:
       summary: "APK installed/available/upgradable packages, repositories, and signing public keys"

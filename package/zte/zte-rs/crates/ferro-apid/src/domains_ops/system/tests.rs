@@ -68,11 +68,13 @@ fn system_and_overview_keep_visible_ram_separate_from_dt_carveouts() {
                   r#""physical_kb":524288"#, r#""hw_reserved_kb":92736"#] {
         assert!(json.contains(field), "{field}");
     }
+    assert!(json.contains(r#""hw_pools_kb":{"bmu":19456,"se_hash":16384,"idm":3072,"ipsec":2048,"woe_ddr":32768,"tcf":18432,"secmon":576}"#));
     let general = resp_body(&handle_system_general_get(Some(&root), &BoardCapabilities::g100s_17n3()));
     assert!(general.contains(r#""mem_physical_kib":524288"#));
     assert!(general.contains(r#""mem_hw_reserved_kib":92736"#));
     fs::remove_file(pools.join("buffer@95000000/reg")).unwrap();
     assert!(snapshot().contains(r#""hw_reserved_kb":null"#));
+    assert!(!snapshot().contains("hw_pools_kb"));
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -27,7 +27,6 @@ const files = {
 	menuJs: path.join(themeDir, 'htdocs/luci-static/resources/menu-zwrt.js'),
 	uci30: path.join(themeDir, 'root/etc/uci-defaults/30_luci-theme-zwrt'),
 	uci99Zwrt: path.join(themeDir, 'root/etc/uci-defaults/99_zwrt-theme'),
-	uci99Board: path.join(repoRoot, 'target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zx279133-theme'),
 	homeJs: path.join(homeDir, 'htdocs/luci-static/resources/view/zte-home/index.js'),
 	homeCss: path.join(homeDir, 'htdocs/luci-static/zte-home/home.css')
 };
@@ -40,7 +39,9 @@ for (const [key, p] of Object.entries(files)) {
 
 execFileSync(process.execPath, ['--check', files.menuJs], { stdio: 'pipe' });
 execFileSync(process.execPath, ['--check', files.homeJs], { stdio: 'pipe' });
-for (const shFile of [files.uci30, files.uci99Zwrt, files.uci99Board]) {
+// The optional theme owns both migration steps; base-files must not run a second copy.
+assert.equal(fs.existsSync(path.join(repoRoot, 'target/linux/zte/zx279133/base-files/etc/uci-defaults/99-zx279133-theme')), false);
+for (const shFile of [files.uci30, files.uci99Zwrt]) {
 	execFileSync('/bin/sh', ['-n', shFile], { stdio: 'pipe' });
 }
 
@@ -826,7 +827,6 @@ elif cmd == 'commit':
 		}));
 
 		runScript(files.uci30, { PKG_UPGRADE: '1' });
-		runScript(files.uci99Board);
 		// Simulate an old 99_theme clobbering mediaurlbase to argon mid-boot
 		const mid = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
 		mid['luci.main.mediaurlbase'] = '/luci-static/argon';
@@ -842,7 +842,7 @@ elif cmd == 'commit':
 		}
 
 		// Scenario 2: Idempotent second run keeps identical clean state
-		runScript(files.uci99Board);
+		runScript(files.uci30);
 		runScript(files.uci99Zwrt);
 		const afterSecond = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
 		assert.deepEqual(afterSecond, afterUpgrade);
@@ -850,7 +850,6 @@ elif cmd == 'commit':
 		// Scenario 3: Fresh install with empty UCI
 		fs.writeFileSync(dbFile, JSON.stringify({}));
 		runScript(files.uci30);
-		runScript(files.uci99Board);
 		runScript(files.uci99Zwrt);
 		const afterFresh = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
 		assert.equal(afterFresh['luci.main.mediaurlbase'], '/luci-static/zwrt');
@@ -866,7 +865,6 @@ elif cmd == 'commit':
 			'luci.themes.Custom': '/luci-static/custom'
 		}));
 		runScript(files.uci30);
-		runScript(files.uci99Board);
 		runScript(files.uci99Zwrt);
 		const afterCustom = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
 		assert.equal(afterCustom['luci.main.mediaurlbase'], '/luci-static/custom');

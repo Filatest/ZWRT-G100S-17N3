@@ -95,7 +95,7 @@ export const NAV_DOMAINS = [
       { id: 'vpn', route: 'security/vpn', title: 'IPsec 与 VPN' },
       { id: 'access', route: 'security/access', title: '访问安全' },
     ],
-    subAliases: { rules: 'rules', ipsec: 'ipsec', wireguard: 'wireguard', proxy: 'proxy', portal: 'portal', pppoe: 'pppoe' },
+    subAliases: { rules: 'rules', ipsec: 'ipsec', 'ipsec-gw': 'ipsec-gw', wireguard: 'wireguard', proxy: 'proxy', portal: 'portal', pppoe: 'pppoe' },
   },
   {
     id: 'F7',
@@ -232,6 +232,7 @@ const SIDEBAR_SUB_ALIASES = {
   'wireless/roam': 'wireless/roaming',
   'security/rules': 'security/firewall',
   'security/ipsec': 'security/vpn',
+  'security/ipsec-gw': 'security/proxy',
   'security/wireguard': 'security/vpn',
   'security/ddnsto': 'security/access',
   'services/routes': 'services/lan',

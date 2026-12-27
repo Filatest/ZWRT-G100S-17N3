@@ -89,7 +89,6 @@ typedef uint32_t __le32;
 #define MT76_N_WCIDS 32
 #define IEEE80211_MLD_MAX_NUM_LINKS 4
 #define IEEE80211_LINK_UNSPECIFIED 15
-#define MT_TX_CB_HOST_INFLIGHT BIT(3)
 #define MT76_PS_DRAIN_HYST 32
 #define MT_PACKET_ID_NO_ACK 0
 #define MT_PACKET_ID_NO_SKB 1
@@ -132,29 +131,20 @@ struct mt76_wcid {
     bool sta, offchannel, sta_disabled, link_valid;
     struct ieee80211_sta *peer;
     unsigned long flags;
-    int idx,phy_idx,non_aql_packets,host_inflight,tx_info;
+    int idx,phy_idx,non_aql_packets,tx_info;
     u8 link_id;
-    u16 ps_inflight_limit;
     int pktid, list, poll_list;
 };
-enum mt7996_ps_source { MT7996_PS_RX, MT7996_PS_MCU, MT7996_PS_BITMAP, MT7996_PS_EXPIRE };
+enum mt7996_ps_source { MT7996_PS_RX, MT7996_PS_MCU, MT7996_PS_BITMAP };
 unsigned long jiffies;
 #define time_before(a,b) ((long)((a)-(b))<0)
 #define msecs_to_jiffies(ms) (ms)
-struct timer_list {unsigned long expires; bool pending;};
-#define timer_container_of(v,t,m) container_of(t,struct mt7996_dev,m)
-static void timer_reduce(struct timer_list *timer, unsigned long expires)
-{
-    if (!timer->pending || time_before(expires, timer->expires))
-        timer->expires=expires;
-    timer->pending=true;
-}
 struct mt7996_sta_link {
     struct mt76_wcid wcid;
     struct {u8 flowid_mask;} twt;
     int woe_ps_lock, woe_ps_sleep, woe_ps_wake;
-    unsigned long woe_sync_at, rx_pm_at;
-    bool woe_sync_valid, woe_rx_deferred, woe_retry;
+    unsigned long rx_pm_at;
+    bool woe_retry;
     int rx_pm_changes;
     int woe_ps_tag[3][2], woe_ps_not_mlo, woe_ps_twt;
     u8 rx_pm,woe_vport;
@@ -197,7 +187,6 @@ struct mt76_dev {
 struct mt7996_dev {
     struct mt76_dev mt76;
     int woe_ps_uni[3], woe_ps_ext5, woe_ps_bad;
-    struct timer_list woe_ps_timer;
 };
 struct mt76_tx_cb {unsigned long jiffies; u16 wcid; u8 pktid; u8 flags;};
 struct ieee80211_hdr {u16 frame_control;};
@@ -255,6 +244,7 @@ static int atomic_cmpxchg(int *p,int old,int newval)
 #define spin_lock(l) spin_lock_bh(l)
 #define spin_unlock(l) spin_unlock_bh(l)
 #define mt76_phy_hw(d,i) ((d)->phy[i]->hw)
+#define mt76_hw(d) ((d)->mt76.hw)
 #define mt76_dev_phy(d,i) ((d)->phy[i])
 #define mt76_worker_schedule(w) (++*(w))
 static void ieee80211_schedule_txq(struct ieee80211_hw *h,struct ieee80211_txq *q)
@@ -399,7 +389,8 @@ int main(void) {
     frame(120,88,0,0);
     assert(d->bm_exact==1 && d->fw_exact==1 && d->dw_skb==1 && !d->tail4);
     assert(links[0].woe_ps_tag[2][1]==1 && links[0].woe_ps_not_mlo==1);
-    assert(!asleep(0) && asleep(1) && !asleep(2));
+    assert(asleep(0) && asleep(1) && !asleep(2));
+    assert(links[0].woe_ps_sleep==1 && links[0].woe_ps_tag[1][1]==0);
     frame(120,88,4,0);frame(124,88,4,0);
     assert(d->tail4==2 && d->fw_plus4==2 && d->dw_fw==1 && d->dw_skb==2);
     assert(d->last_shape==(((u64)124<<48)|((u64)124<<32)|((u64)88<<16)|72));
@@ -410,7 +401,7 @@ int main(void) {
     assert(chip.woe_ps_bad==3 && d->bad_hdr==3 && d->dw_other==1 && d->tail4==2);
     /* A real second TLV still acts. A plausible unknown TLV stays unknown.
      * A complete header with a short body/count is not a transport tail. */
-    frame(128,96,8,1);assert(asleep(0) && chip.woe_ps_uni[1]==1);
+    frame(128,96,8,1);assert(asleep(0) && chip.woe_ps_uni[1]==1 && links[0].woe_ps_tag[1][1]==1);
     frame(120,88,4,2);frame(120,88,4,3);frame(128,96,8,4);
     assert(d->bad_body==1 && d->bad_count==1);
     frame(124,92,4,5);
@@ -532,11 +523,11 @@ int main(void)
     init();
     links[1].twt.flowid_mask=1;
     report(bitmap,sizeof(bitmap),0);
-    assert(chip.woe_ps_uni[2]==1 && events==1);
+    assert(chip.woe_ps_uni[2]==1 && events==2);
     assert(links[0].woe_ps_tag[2][1]==1 && links[0].woe_ps_not_mlo==1);
     assert(links[1].woe_ps_tag[2][1]==1 && links[1].woe_ps_twt==1);
     assert(links[2].woe_ps_tag[2][0]==1 && links[2].woe_ps_wake==1);
-    assert(!asleep(0) && !asleep(1) && !dev->tx_worker);
+    assert(asleep(0) && !asleep(1) && dev->tx_worker==1);
     report(two,sizeof(two),0);
     assert(chip.woe_ps_uni[1]==1 && links[0].woe_ps_tag[1][1]==1);
     assert(links[1].woe_ps_tag[1][0]==1 && links[1].woe_ps_wake==1);
@@ -584,14 +575,14 @@ int main(void)
     assert(asleep(0)&&asleep(1)&&!asleep(2)&&events==2&&enter==2);
     assert(links[0].woe_ps_sleep==1&&dev->tx_worker==2);
     report(bitmap,sizeof(bitmap),0);
-    assert(asleep(0)&&asleep(1)&&!asleep(2)&&events==4);
-    assert(links[0].woe_ps_wake==0&&links[2].woe_ps_wake==1);
-    assert(dev->tx_worker==2);
+    assert(!asleep(0)&&asleep(1)&&!asleep(2)&&events==5);
+    assert(links[0].woe_ps_wake==1&&links[2].woe_ps_wake==1);
+    assert(dev->tx_worker==3);
     u8 full[180]={2,0,180,0};full[4]=0x28;
     report(full,sizeof(full),0);
-    assert(asleep(0)&&!asleep(1)&&asleep(2)&&events==6);
-    assert(txq[1].scheduled==1&&txq[0].scheduled==0);
-    report(leave_ps,8,0);assert(!asleep(0)&&txq[0].scheduled==1);
+    assert(asleep(0)&&!asleep(1)&&asleep(2)&&events==8);
+    assert(txq[1].scheduled==1&&txq[0].scheduled==1);
+    report(leave_ps,8,0);assert(!asleep(0)&&txq[0].scheduled==2);
     links[0].twt.flowid_mask=2;
     int count=events;
     report(enter_ps,8,0);observation(0,true);
@@ -611,6 +602,8 @@ int main(void)
     report(enter_ps,8,0);assert(events==count);
     links[0].wcid.sta=true;
     observation(0,true);assert(!asleep(0)&&events==count);
+    /* A new station has not received firmware PS_SYNC yet. */
+    init();count=events;
     links[0].woe_vport=17;links[0].rx_pm=2;
     mt7996_woe_ps_binding(&chip,&links[0],true);
     assert(asleep(0)&&links[0].woe_rx_ps);
@@ -623,7 +616,7 @@ int main(void)
     assert(asleep(0)&&links[0].woe_rx_ps&&events==count+1&&!last_mcu);
     report(enter_ps,8,0);assert(asleep(0)&&!links[0].woe_rx_ps);
     mt7996_woe_ps_binding(&chip,&links[0],false);assert(asleep(0));
-    count=events;observation(0,false);assert(asleep(0)&&events==count);
+    count=events;observation(0,false);assert(!asleep(0)&&events==count+1);
     mt7996_woe_ps_binding(&chip,&links[0],true);
     observation(0,false);assert(!asleep(0)&&events==count+1&&!last_mcu);
     /* 2.4 GHz MLO link (links[2], phy_idx=0) must still reject RX-PM fallback. */
@@ -635,7 +628,7 @@ int main(void)
     links[2].woe_pm_fallback=true; /* guard even a stale fallback flag on 2.4G MLO */
     observation(2,true);assert(!asleep(2)&&events==count);
     links[2].woe_pm_fallback=false;links[2].woe_vport=0;links[2].rx_pm=0;
-    jiffies+=40; /* older setup bitmap is no longer authoritative */
+    init(); /* A new association may use RX fallback before its first PS_SYNC. */
     /* Bound 5 GHz MLO setup WCID (links[1], phy_idx=1) permits per-link RX-PM fast gate. */
     count=events;
     links[1].woe_vport=18;links[1].rx_pm=2;
@@ -648,29 +641,26 @@ int main(void)
     assert(asleep(1)&&links[1].woe_rx_ps&&events==count+1&&!last_mcu);
     report(bitmap,sizeof(bitmap),0);
     assert(asleep(1)&&!links[1].woe_rx_ps&&last_mcu);
-    /* A fresh tag-2 sleep beats an old PM-clear, without freezing RX fallback. */
+    /* Firmware controls sleep; a verified unicast PM-clear wakes immediately. */
     count=events;
-    jiffies+=39; observation(1,false);
-    assert(asleep(1)&&events==count);
     jiffies++; observation(1,false);
     assert(!asleep(1)&&events==count+1&&!last_mcu);
-    /* The expiry racing the already accepted RX wake cannot replay it. */
-    count=events;
-    mt7996_mac_ps_expire(&chip.woe_ps_timer);
-    assert(!asleep(1)&&events==count);
+    jiffies+=40; observation(1,false);
+    assert(!asleep(1)&&events==count+1);
     mt7996_woe_ps_binding(&chip,&links[1],false);
-    links[1].rx_pm=1;
     mt7996_woe_ps_binding(&chip,&links[1],true);
     observation(1,true);
-    assert(asleep(1)&&!last_mcu);
+    assert(!asleep(1)&&events==count+1);
     report(bitmap,sizeof(bitmap),0);
     mt7996_woe_ps_binding(&chip,&links[1],false);
     assert(asleep(1)); /* firmware-owned PS bit preserved on unbind */
     count=events;observation(1,false);
-    assert(asleep(1)&&events==count);
-    links[1].woe_vport=0;observation(1,false);
-    assert(asleep(1)&&events==count);
+    assert(!asleep(1)&&events==count+1);
+    links[1].woe_vport=0; observation(1,false);
+    assert(!asleep(1)&&events==count+1);
     links[1].woe_vport=18;
+    report(bitmap,sizeof(bitmap),0);
+    assert(asleep(1));count=events;
     int wake_before=links[1].woe_ps_wake;
     assert(!twt_add(&chip,&links[1],-1));
     assert(asleep(1)&&!links[1].twt.flowid_mask&&events==count);
@@ -678,13 +668,13 @@ int main(void)
     assert(!asleep(1)&&events==count+1&&last_mcu);
     assert(links[1].woe_ps_wake==wake_before&&!in_rcu);
     mt7996_mac_twt_ps_release(&chip,&links[1]);assert(events==count+1);
-    observation(0,true);assert(asleep(0));
+    report(enter_ps,8,0);assert(asleep(0));
     count=events;
     assert(twt_add(&chip,&links[0],0));
     assert(!asleep(0)&&!links[0].woe_rx_ps&&events==count+1&&last_mcu);
     observation(0,true);assert(!asleep(0)&&events==count+1);
     links[0].twt.flowid_mask=0;
-    observation(0,true);assert(asleep(0));
+    report(enter_ps,8,0);assert(asleep(0));
     mt7996_mac_reset_sta_ps(&chip);
     for(int i=0;i<3;i++)
         assert(!asleep(i)&&!links[i].woe_rx_ps&&!links[i].woe_ps_lock&&!links[i].rx_pm);
@@ -693,92 +683,44 @@ int main(void)
 """
 
 ARBITRATION_CASES = PS_HELPERS + r"""
-static void expire(unsigned long deadline)
-{
-    struct timer_list *timer = &chip.woe_ps_timer;
-    assert(timer->pending && timer->expires == deadline);
-    jiffies=deadline;
-    timer->pending=false;
-    mt7996_mac_ps_expire(timer);
-    assert(!in_rcu);
-}
 int main(void)
 {
     const u8 sleep[]={2,0,5,0,BIT(4)}, wake[]={2,0,5,0,0};
     struct mt7996_sta_link *link=&links[1];
     init();
+    dev->wcid[3]=dev->wcid[5]=NULL;
     link->woe_vport=18;
     mt7996_woe_ps_binding(&chip,link,true);
-
-    /* One clear at 39 ms, then silence: the timer, not a second RX, wakes it. */
+    /* A PM clear is immediate. No legacy 40 ms timer can resurrect it. */
     report(sleep,sizeof(sleep),0);
     int count=events;
     jiffies=39; observation(1,false);
-    assert(asleep(1) && events==count && link->woe_rx_deferred);
-    expire(40);
     assert(!asleep(1) && events==count+1 && !last_mcu && txq[1].scheduled==1);
-    assert(!chip.woe_ps_timer.pending && !link->woe_rx_deferred);
-
-    /* An identical PM-set after FW wake is a new sleep, even in the same tick. */
-    observation(1,true);
-    assert(asleep(1) && link->rx_pm==2);
-    report(wake,sizeof(wake),0);
-    assert(!asleep(1) && !link->rx_pm && last_mcu);
-    count=events;
-    observation(1,true);
-    assert(asleep(1) && events==count+1 && !last_mcu);
-    /* Exercise the effective-state mismatch independently of invalidation. */
-    clear_bit(MT_WCID_FLAG_PS,&link->wcid.flags);
-    observation(1,true);
-    assert(asleep(1) && events==count+2);
-    report(wake,sizeof(wake),0);
-    mt7996_woe_ps_binding(&chip,link,false);
-    jiffies+=50;
-    mt7996_woe_ps_binding(&chip,link,true);
-    assert(!asleep(1) && !link->rx_pm && !link->woe_rx_ps);
-
-    /* A newer PM-set or firmware sleep must supersede the deferred clear. */
+    jiffies++; observation(1,false); assert(events==count+1 && !asleep(1));
+    /* A real firmware sample takes precedence over subsequent PM-set. */
+    for (int i=0;i<3;i++) {
+        report(sleep,sizeof(sleep),0);assert(asleep(1) && !link->rx_pm);
+        jiffies+=i ? 39 : 1; observation(1,false);
+        assert(!asleep(1) && !link->woe_rx_ps);
+        count=events;observation(1,true);
+        assert(!asleep(1) && events==count && link->rx_pm==2);
+        mt7996_woe_ps_binding(&chip,link,false);
+        jiffies+=50;mt7996_woe_ps_binding(&chip,link,true);
+        assert(!asleep(1) && !link->woe_rx_ps && link->woe_pm_fallback);
+        report(wake,sizeof(wake),0);
+        assert(!asleep(1) && !link->rx_pm && last_mcu);
+    }
     report(sleep,sizeof(sleep),0);
-    jiffies+=38; observation(1,false);
-    jiffies++; observation(1,true);
-    count=events; expire(130);
-    assert(asleep(1) && events==count);
-    report(sleep,sizeof(sleep),0);
-    jiffies++; observation(1,false);
-    jiffies++; report(sleep,sizeof(sleep),0);
-    count=events; expire(170);
-    assert(asleep(1) && events==count && !link->rx_pm);
-
-    /* An earlier timer cannot shorten another bitmap's precedence window. */
-    report(sleep,sizeof(sleep),0);
-    jiffies++; observation(1,false);
-    jiffies++; report(sleep,sizeof(sleep),0);
-    jiffies++; observation(1,false);
-    count=events; expire(210);
-    assert(asleep(1) && events==count);
-    expire(212);
-    assert(!asleep(1) && events==count+1);
-
-    /* A key transition drops the vport but not the last accepted clear. */
-    report(sleep,sizeof(sleep),0);
-    jiffies++; observation(1,false);
-    assert(asleep(1) && link->woe_rx_deferred);
     int scheduled=txq[1].scheduled;
     link->woe_vport=0;
     mt7996_woe_ps_binding(&chip,link,false);
-    assert(!asleep(1) && txq[1].scheduled==scheduled+1 && !link->woe_rx_deferred);
-    link->woe_vport=18;
-    mt7996_woe_ps_binding(&chip,link,true);
-    assert(!asleep(1) && link->woe_pm_fallback && !link->woe_rx_ps);
-    count=events; expire(252);
-    assert(!asleep(1) && events==count && txq[1].scheduled==scheduled+1);
-
-    /* No cached pointer survives WCID removal. */
+    assert(asleep(1) && txq[1].scheduled==scheduled);
+    observation(1,false);assert(!asleep(1) && txq[1].scheduled==scheduled+1);
     report(sleep,sizeof(sleep),0);
-    jiffies++; observation(1,false);
     dev->wcid[4]=NULL;
-    count=events; expire(292);
+    count=events; observation(1,false);
     assert(asleep(1) && events==count);
+    init(); link=&links[1];
 
     /* Detached retries accept only the original, published 5 GHz setup WCID. */
     struct mt7996_sta *msta=&mstas[1];
@@ -793,10 +735,9 @@ int main(void)
     rcu_read_lock();
     mt7996_mac_ps_update(&chip,link,true,MT7996_PS_BITMAP);
     jiffies+=39; mt7996_mac_rx_pm(&chip,link,false);
-    rcu_read_unlock();
-    count=events; expire(332);
-    assert(!test_bit(MT_WCID_FLAG_PS,&link->wcid.flags) && events==count+1);
-    rcu_read_lock();
+    assert(!test_bit(MT_WCID_FLAG_PS,&link->wcid.flags) && !last_mcu);
+    /* Only an association without PS_SYNC can use PM-set as a fallback. */
+    link->woe_ps_sleep = link->woe_ps_wake = 0;
     msta->woe_setup_wcid=5;
     mt7996_mac_rx_pm(&chip,link,true);
     assert(!test_bit(MT_WCID_FLAG_PS,&link->wcid.flags));
@@ -894,7 +835,9 @@ int main(void)
             assert(++turns<20);
             dev->tx_worker=0;
             run_turn();
-            assert(enqueued-before<=64);
+            assert(enqueued-before==min_t(int,256,size-before));
+            /* A turn has four 64-frame publications at most. */
+            assert(dma.kicks==(enqueued+63)/64);
             if (txq[0].pending) assert(dev->tx_worker==1);
         } while (dev->tx_worker);
         assert(!txq[0].pending&&enqueued==size);
@@ -905,8 +848,8 @@ int main(void)
     /* A continuous producer plus prompt completions cannot hold BH off. */
     begin(1);replenish=true;
     run_turn();
-    assert(enqueued==64&&dma.kicks==1&&dev->tx_worker==1);
-    assert(rounds==1&&returned==1&&txq[0].pending==1);
+    assert(enqueued==256&&dma.kicks==4&&dev->tx_worker==1);
+    assert(rounds==4&&returned==4&&txq[0].pending==1);
     /* Another station gets the next DRR slot behind a long WOE burst. */
     begin(300);automatic=false;
     ready[0]=&txq[0];ready[1]=&txq[1];
@@ -920,7 +863,7 @@ int main(void)
     begin(300);fail_at=1;run_turn();assert(!dma.kicks&&!enqueued);
     begin(300);fail_at=65;run_turn();assert(dma.kicks==1&&enqueued==64);
     begin(300);fail_at=72;run_turn();
-    assert(dma.kicks==1&&kick_at[0]==64);
+    assert(dma.kicks==2&&kick_at[0]==64&&kick_at[1]==71);
     begin(300);trigger_ps=12;
     stas[0].airtime[0].aql_tx_pending=4;
     run_turn();
@@ -1027,51 +970,35 @@ int main(void)
     l->woe_pm_fallback = true;
     l->wcid.phy_idx = 1;
 
-    /* Unbound or non-MT7993 non-MLO ignores bitmap awake/sleep. */
+    /* Only MT7993 accepts a legacy STA bitmap; an unbound station
+     * must still wake its scheduler even when it has no NPU vport. */
     observation(0, true);
     assert(asleep(0) && l->woe_rx_ps && l->rx_pm == 2);
     l->woe_vport = 0;
-    report(bm_awake, sizeof(bm_awake), 0);
-    assert(asleep(0) && l->woe_ps_not_mlo == 1 && !l->woe_ps_wake);
-    l->woe_vport = 20;
     match_chip = false;
     report(bm_awake, sizeof(bm_awake), 0);
-    assert(asleep(0) && l->woe_ps_not_mlo == 2 && !l->woe_ps_wake);
+    assert(asleep(0) && l->woe_ps_not_mlo == 1 && !l->woe_ps_wake);
     match_chip = true;
-
-    /* Bitmap sleep (t2_1) stays ignored for non-MLO even when bound. */
-    l->rx_pm_at = jiffies;
-    jiffies += 50;
-    observation(0, false);
-    assert(!asleep(0));
+    report(bm_awake, sizeof(bm_awake), 0);
+    assert(!asleep(0) && l->woe_ps_not_mlo == 2 && l->woe_ps_wake == 1);
+    assert(!l->woe_rx_ps && !l->rx_pm && txq[0].scheduled==1);
+    l->woe_vport = 20;
     report(bm_sleep, sizeof(bm_sleep), 0);
-    assert(!asleep(0) && l->woe_ps_not_mlo == 3 && !l->woe_ps_sleep);
-
-    /* Fresh RX PM=1 (<40 ms): in-flight pre-sleep bitmap awake must not race. */
-    observation(0, true);
-    int ev0 = events;
-    jiffies += 39;
-    report(bm_awake, sizeof(bm_awake), 0);
-    assert(asleep(0) && l->woe_rx_ps && l->rx_pm == 2 && events == ev0 && !l->woe_ps_wake);
-
-    /* At >=40 ms, bitmap awake clears stale ps_active=1 (e.g. PS-Poll/hdr_trans wake). */
-    jiffies += 1;
-    report(bm_awake, sizeof(bm_awake), 0);
-    assert(!asleep(0) && !l->woe_rx_ps && l->rx_pm == 0);
-    assert(l->woe_ps_wake == 1 && events == ev0 + 1 && last_mcu);
-
-    /* Subsequent periodic bitmap awake while already awake must not inflate wake count. */
-    jiffies += 100;
-    report(bm_awake, sizeof(bm_awake), 0);
-    assert(!asleep(0) && l->woe_ps_wake == 1 && events == ev0 + 1);
-
+    assert(asleep(0) && l->woe_ps_not_mlo==3 && l->woe_ps_sleep==1);
+    jiffies+=39; report(bm_awake, sizeof(bm_awake), 0);
+    assert(!asleep(0) && l->woe_ps_wake==2 && txq[0].scheduled==2);
+    int ev0=events;
+    observation(0,true);assert(!asleep(0) && events==ev0);
+    jiffies+=100; report(bm_awake, sizeof(bm_awake), 0);
+    assert(!asleep(0) && l->woe_ps_wake==3 && events==ev0+1);
+    assert(txq[0].scheduled==2 && !l->rx_pm);
     /* MCU-owned sleep (!woe_rx_ps) can be cleared by bitmap awake immediately. */
     const u8 mcu_sleep[] = {1, 0, 8, 0, 1, 0, 3, 0x80};
     report(mcu_sleep, sizeof(mcu_sleep), 0);
     assert(asleep(0) && !l->woe_rx_ps);
     ev0 = events;
     report(bm_awake, sizeof(bm_awake), 0);
-    assert(!asleep(0) && l->woe_ps_wake == 2 && events == ev0 + 1 && last_mcu);
+    assert(!asleep(0) && l->woe_ps_wake == 4 && events == ev0 + 1 && last_mcu);
     assert(!in_rcu && !in_bh);
     return 0;
 }
@@ -1138,22 +1065,21 @@ static bool match_chip=true;
             self.assertIn('memset(msta_link->woe_ps_tag, 0,', (work / 'mt7996/main.c').read_text())
             self.assertIn('mt7996_mac_rx_pm(dev, link, ieee80211_has_pm(fc));', ops)
             init = (work / 'mt7996/init.c').read_text()
-            self.assertIn('timer_setup(&dev->woe_ps_timer, mt7996_mac_ps_expire, 0);', init)
-            self.assertIn('timer_shutdown_sync(&dev->woe_ps_timer);',
-                          function(init, 'mt7996_unregister_device'))
+            self.assertNotIn('woe_ps_timer', init + ops + radio)
+            self.assertIn('mt7996_mac_reset_sta_ps(dev);', ops)
+            self.assertIn('if (asleep &&', function(ops, 'mt7996_mac_ps_update'))
             wire = header[header.index('struct mt7996_mcu_rxd {'):
                           header.index('struct mt7996_mcu_uni_event {')]
             wire += connac[connac.index('struct tlv {'):].split('} __packed;', 1)[0] + '} __packed;\n'
             wire += header[header.index('struct mt7996_mcu_ps_sync_event {'):
                            header.index('struct mt7996_mcu_thermal_notify {')]
             funcs = ''.join(function(tx, n) for n in
-                            ('mt76_ps_schedule_sta', 'mt76_sta_ps_transition',
-                             'mt76_wcid_unthrottle_ps_drain'))
+                            ('mt76_ps_schedule_sta', 'mt76_sta_ps_transition'))
             funcs += ''.join(function(ops, n) for n in
                              ('mt7996_mlo_link_awake', 'mt7996_sta_sync_mlo_ps',
-                              'mt7996_ps_sync_fresh', 'mt7996_ps_retry_link',
+                              'mt7996_ps_retry_link',
                               'mt7996_woe_ps_binding', 'mt7996_mac_ps_update',
-                              'mt7996_mac_rx_pm', 'mt7996_mac_ps_expire',
+                              'mt7996_mac_rx_pm',
                               'mt7996_mac_twt_ps_release', 'mt7996_mac_reset_sta_ps'))
             funcs += function(mcu, 'mt7996_mcu_ps_transition') + function(mcu, 'mt7996_mcu_rx_ps_sync')
             for name in ('MCU_EVENT_EXT', 'MCU_UNI_EVENT_THERMAL'):
@@ -1220,7 +1146,10 @@ static int submit_real(struct mt76_phy *p, struct mt76_queue *q, int id,
     (void)p; (void)q; (void)id; (void)sta;
     if (s->err)
         return s->err;
-    mt76_tx_status_skb_add(dev, w, s);
+    int pid=mt76_tx_status_skb_add(dev, w, s);
+    if (s->tx.flags & IEEE80211_TX_CTL_NO_ACK)
+        assert(pid == MT_PACKET_ID_NO_ACK);
+    enqueued++;
     return 0;
 }
 int main(void)
@@ -1235,63 +1164,56 @@ int main(void)
     dev->hw = &hw;
     ops.tx_queue_skb = submit_real;
     rcu_read_lock();
-    /* 1. Pre-increment + rollback on tx_queue_skb < 0. */
-    norm.err = -1;
+    /* The native count is acquired on successful non-AQL submission, never
+     * on failure or when a packet already carries an airtime estimate. */
+    norm.tx.tx_time_est=0;
+    norm.err=-1;
     assert(__mt76_tx_queue_skb(&phy[0], 0, &norm, a, a->peer, &stop) < 0);
-    assert(a->host_inflight == 0 && !stop);
-    norm.err = 0;
-
-    /* 2. MT_TX_CB_HOST_INFLIGHT set before NO_ACK early return & survives disassoc (wcid->sta=0). */
+    assert(!a->non_aql_packets && !stop && !enqueued);
+    norm.err=0;
     assert(!__mt76_tx_queue_skb(&phy[0], 0, &noack, a, a->peer, &stop));
-    assert(a->host_inflight == 1 && (noack.tx.cb.flags & MT_TX_CB_HOST_INFLIGHT));
-    a->sta = 0;
-    mt76_tx_check_host_inflight(dev, a, &noack);
-    assert(a->host_inflight == 0);
-    a->sta = 1;
-
-    /* 3. Burst *stop prevents overshoot at ps_inflight_limit=8 (not 64). */
-    assert(!mt76_wcid_set_ps_inflight_limit(dev, a, 8));
-    for (int i = 0; i < 8; i++) {
-        stop = false;
-        assert(!__mt76_tx_queue_skb(&phy[0], 0, &norm, a, a->peer, &stop));
-        assert(stop == (i == 7));
+    assert(!a->non_aql_packets && enqueued==1 && !noack.tx.cb.flags);
+    noack.tx.tx_time_est=0;
+    assert(!__mt76_tx_queue_skb(&phy[0], 0, &noack, a, a->peer, &stop));
+    assert(a->non_aql_packets==1);
+    a->sta=false;
+    mt76_tx_check_non_aql(dev,a,&noack);
+    mt76_tx_check_non_aql(dev,a,&noack);
+    assert(!a->non_aql_packets && !txq[0].scheduled);
+    a->sta=true;
+    /* The 16-frame non-AQL cap, not a retired private hold window, now
+     * sets stop. A full station must not starve another station's DRR slot. */
+    for (int i=0;i<MT_MAX_NON_AQL_PKT;i++) {
+        stop=false;
+        assert(!__mt76_tx_queue_skb(&phy[0],0,&norm,a,a->peer,&stop));
+        assert(stop==(i==MT_MAX_NON_AQL_PKT-1));
     }
-    assert(a->host_inflight == 8);
-
-    /* 4. Throttled STA A yields AC to awake STA B without pinning DRR. */
-    txq[0].pending = 10; txq[1].pending = 5;
-    ready[0] = &txq[0]; ready[1] = &txq[1]; next = 0; returned = 0;
-    assert(mt76_txq_schedule_list(&phy[0], AC0, &budget) == 5);
-    assert(test_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &a->flags));
-    assert(txq[0].pending == 10 && txq[1].pending == 0 && returned == 1);
-
-    /* 5. Hysteresis re-arm (limit=8 -> hyst=4 -> rearms once at pending==4, not at 7..5). */
-    for (int i = 0; i < 3; i++) {
-        mt76_tx_check_host_inflight(dev, a, &norm);
-        assert(test_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &a->flags) && txq[0].scheduled == 0);
+    txq[0].pending=10;txq[1].pending=5;
+    ready[0]=&txq[0];ready[1]=&txq[1];next=0;returned=0;
+    assert(mt76_txq_schedule_list(&phy[0],AC0,&budget)==5);
+    assert(txq[0].pending==10 && !txq[1].pending && returned==1);
+    assert(a->non_aql_packets==MT_MAX_NON_AQL_PKT && b->non_aql_packets==5);
+    mt76_tx_check_non_aql(dev,a,&norm);
+    assert(txq[0].scheduled==1 && a->non_aql_packets==MT_MAX_NON_AQL_PKT-1);
+    for (int i=0;i<MT_MAX_NON_AQL_PKT;i++) {
+        mt76_tx_check_non_aql(dev,a,&norm);
+        mt76_tx_check_non_aql(dev,b,&norm);
     }
-    mt76_tx_check_host_inflight(dev, a, &norm);
-    assert(a->host_inflight == 4 && !test_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &a->flags));
-    assert(txq[0].scheduled == 1);
-
-    /* 6. Unstick on limit clear (returns true, unthrottle reschedules queues). */
-    a->host_inflight = 8;
-    ready[0] = &txq[0]; ready[1] = NULL; next = 0;
-    assert(mt76_txq_schedule_list(&phy[0], AC0, &budget) == 0);
-    assert(test_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &a->flags));
-    assert(mt76_wcid_set_ps_inflight_limit(dev, a, 0) == true);
-    assert(!test_bit(MT_WCID_FLAG_PS_DRAIN_THROTTLED, &a->flags));
-    rcu_read_unlock();
-    mt76_wcid_unthrottle_ps_drain(dev, a->idx);
-    assert(txq[0].scheduled == 2);
-
-    /* 7. MLO def_wcid shared accounting across links (b completes a's frame). */
-    rcu_read_lock();
-    a->host_inflight = 0; b->host_inflight = 0; b->def_wcid = a; a->def_wcid = a;
-    assert(!__mt76_tx_queue_skb(&phy[0], 0, &norm, b, b->peer, NULL));
-    assert(a->host_inflight == 1 && b->host_inflight == 0);
-    mt76_tx_check_host_inflight(dev, a, &norm);
-    assert(a->host_inflight == 0);
+    assert(!a->non_aql_packets && !b->non_aql_packets && txq[0].scheduled==1);
+    /* Single wake frame, followed by re-arm on completion; never leak
+     * per-link credits into another association on disassociation. */
+    mt76_sta_ps_transition(dev,a,true);
+    ready[1]=NULL; next=0;
+    assert(mt76_txq_schedule_list(&phy[0],AC0,&budget)==1);
+    next=0;assert(mt76_txq_schedule_list(&phy[0],AC0,&budget)==0);
+    assert(a->non_aql_packets==1 && txq[0].pending==9);
+    mt76_tx_check_non_aql(dev,a,&norm);mt76_ps_tx_complete(dev,a);
+    assert(!a->non_aql_packets && txq[0].scheduled==2);
+    b->def_wcid=a; a->def_wcid=a;
+    assert(!__mt76_tx_queue_skb(&phy[0],0,&norm,b,b->peer,NULL));
+    assert(a->non_aql_packets==1 && !b->non_aql_packets);
+    mt76_tx_check_non_aql(dev,a,&norm);
+    assert(!a->non_aql_packets);
     rcu_read_unlock();
     return 0;
 }
@@ -1300,16 +1222,16 @@ int main(void)
             work = Path(tmp)
             prepare(work)
             tx = (work / 'tx.c').read_text()
+            self.assertRegex((work / 'mt76.h').read_text(), r'#define MT_MAX_NON_AQL_PKT\s+16\b')
+            self.assertNotIn("mt76_wcid_set_ps_inflight_limit(", tx)
             funcs = function((work / 'mt76.h').read_text(), 'mt76_queue_is_zte_woe_tx')
             funcs += ''.join(function(tx, name) for name in
                              ('mt76_ps_schedule_sta', 'mt76_sta_ps_transition',
                               'mt76_tx_accounting_wcid',
                               'mt76_wcid_ps_throttled',
-                              'mt76_wcid_set_ps_inflight_limit',
-                              'mt76_wcid_unthrottle_ps_drain',
                               'mt76_ps_tx_complete',
                               'mt76_tx_status_skb_add',
-                              'mt76_tx_check_host_inflight',
+                              'mt76_tx_check_non_aql',
                               '__mt76_tx_queue_skb', 'mt76_txq_sw_stopped',
                               'mt76_txq_send_burst',
                               'mt76_txq_schedule_list'))
@@ -1463,7 +1385,9 @@ int main(void)
     mt7996_woe_ps_binding(&chip, def, true);
     assert(def->woe_pm_fallback);
     rcu_read_lock();
-    mt7996_mac_ps_update(&chip, def, true, false); /* instant RX-PM on bound 5G */
+    /* New setup association with no firmware sample permits 5 GHz RX-PM fallback. */
+    def->woe_ps_sleep=def->woe_ps_wake=0;
+    mt7996_mac_ps_update(&chip, def, true, false);
     assert(test_bit(MT_WCID_FLAG_PS, &def->wcid.flags));
     assert(!test_bit(MT_WCID_FLAG_PS, &sec->wcid.flags));
     assert(test_bit(MT_WCID_FLAG_MLO_AWAKE, &def->wcid.flags));
@@ -1496,12 +1420,12 @@ int main(void)
             funcs += ''.join(function(tx, name) for name in
                              ('mt76_ps_schedule_sta', 'mt76_sta_ps_transition',
                               'mt76_tx_accounting_wcid', 'mt76_wcid_ps_throttled',
-                              'mt76_wcid_unthrottle_ps_drain', 'mt76_ps_tx_complete',
+                              'mt76_ps_tx_complete',
                               'mt76_txq_sw_stopped',
                               'mt76_txq_send_burst', 'mt76_txq_schedule_list'))
             funcs += ''.join(function(ops, name) for name in
                              ('mt7996_mlo_link_awake', 'mt7996_sta_sync_mlo_ps',
-                              'mt7996_ps_sync_fresh', 'mt7996_ps_retry_link',
+                              'mt7996_ps_retry_link',
                               'mt7996_woe_ps_binding', 'mt7996_mac_ps_update',
                               'mt7996_mac_reset_sta_ps',
                               'mt7996_mlo_link_usable', 'mt7996_mlo_tx_link_id'))

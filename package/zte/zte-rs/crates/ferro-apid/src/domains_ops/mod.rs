@@ -13,6 +13,7 @@
 //! - Managed core services protected against accidental stop/disable; factory-reset respects Heyang read-only NAND guard
 
 mod lab;
+pub(crate) mod npu;
 mod security;
 mod services;
 pub(crate) mod shared;

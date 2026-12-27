@@ -734,6 +734,7 @@ fn render_app_detail_json_ex(
             w.kv_str("config_content", &cfg_content);
             w.kv_u64("config_bytes", cfg_content.len() as u64);
             w.kv_bool("npu_offload", meta.npu_offload);
+            meta.write_direct_fields(&mut w);
             if let Some(ref f4) = meta.fakeip4 {
                 w.kv_str("fakeip4", f4);
             }
@@ -988,6 +989,16 @@ pub fn handle_app_config_post(
             req_id,
         );
     }
+    if root.as_obj().is_some_and(|fields| fields.iter().any(|(k, _)| k.starts_with("direct_")))
+        && (action != "save" || !PROXY_ENGINES.contains(&app))
+    {
+        return HttpResponse::error_json(
+            400,
+            "VALIDATION_ERROR",
+            "直连配置仅支持保存到代理核心",
+            req_id,
+        );
+    }
     if action == "install_mihomo" && app != "mihomo" {
         return HttpResponse::error_json(
             400,
@@ -1098,6 +1109,94 @@ mod tests {
         build_tailscale_up_args, extract_tailscale_auth_url, parse_tailscale_status_json,
         parse_zerotier_listnetworks, TailscalePref,
     };
+
+    #[test]
+    fn direct_offload_api_round_trips_per_engine_and_restores_the_previous_policy() {
+        use ferro_common::json::JsonValue;
+        let root = make_sysroot("direct_api");
+        let board = BoardCapabilities::g100s_17n3();
+        let read = |app: &str| {
+            let req = make_get(&format!("app={app}"));
+            let resp = handle_app_config_get(&req, Some(&root), &board);
+            assert_eq!(resp.status, 200);
+            JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
+        };
+        for app in PROXY_ENGINES {
+            let value = read(app);
+            assert_eq!(value.get_bool("direct_offload"), Some(false));
+            for key in ["direct_cidrs_v4", "direct_cidrs_v6"] {
+                assert!(value.get_array(key).unwrap().is_empty());
+            }
+        }
+
+        let post = |text: &str| {
+            handle_app_config_post(&make_post(text), Some(&root), &board, "direct")
+        };
+        let initial = post(r#"{"app":"mihomo","action":"save","mode":"tproxy","restart":false,"direct_offload":false,"direct_cidrs_v4":["10.0.0.0/8"],"direct_cidrs_v6":["fd00::/8"]}"#);
+        assert_eq!(initial.status, 200);
+        let path = root.join("etc/ferro/proxy-mihomo.json");
+        let baseline = fs::read(&path).unwrap();
+        let settings = read("mihomo");
+        assert_eq!(settings.get_bool("direct_offload"), Some(false));
+        assert_eq!(settings.get_array("direct_cidrs_v4").unwrap()[0].as_str(), Some("10.0.0.0/8"));
+        assert_eq!(settings.get_array("direct_cidrs_v6").unwrap()[0].as_str(), Some("fd00::/8"));
+
+        fs::write(root.join("etc/mihomo/config.yaml"), "mode: rule\n").unwrap();
+        let resp = post(r#"{"app":"mihomo","action":"save","mode":"tproxy","enabled":true,"restart":true,"direct_offload":true,"direct_cidrs_v6":[]}"#);
+        assert_eq!(resp.status, 200);
+        let reply = JsonValue::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(reply.get_bool("confirm_required"), Some(true));
+        assert_eq!(reply.get("tx").unwrap().get_str("domain"), Some("proxy"));
+        assert_eq!(reply.get_bool("direct_offload"), Some(true));
+        let settings = read("mihomo");
+        assert_eq!(settings.get_bool("direct_offload"), Some(true));
+        assert_eq!(settings.get_array("direct_cidrs_v4").unwrap().len(), 1);
+        assert!(settings.get_array("direct_cidrs_v6").unwrap().is_empty());
+        assert_eq!(read("sing-box").get_bool("direct_offload"), Some(false));
+        crate::infra::tx::rollback_tx(Some(&root), reply.get_str("tx_id"), None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), baseline);
+        assert_eq!(read("mihomo").get_bool("direct_offload"), Some(false));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn direct_offload_api_rejects_ambiguous_or_invalid_cidrs_without_any_write() {
+        let root = make_sysroot("direct_invalid");
+        let board = BoardCapabilities::g100s_17n3();
+        let path = root.join("etc/ferro/proxy-mihomo.json");
+        let original = r#"{"direct_offload":true,"direct_cidrs_v4":["10.0.0.0/8"],"direct_cidrs_v6":["::/0"]}"#;
+        fs::write(&path, original).unwrap();
+        let invalid = load_proxy_meta(Some(&root), "mihomo");
+        assert!(!invalid.direct_offload && invalid.direct_cidrs_v4.is_empty());
+        for fields in [
+            r#""direct_offload":"true""#,
+            r#""direct_offload":1"#,
+            r#""direct_offload":false,"direct_offload":true"#,
+            r#""direct_offload":true,"direct_cidrs_v4":[""]"#,
+            r#""direct_cidrs_v4":["10.0.0.0/+8"]"#,
+            r#""direct_cidrs_v4":["10.0.0.0/33"]"#,
+            r#""direct_cidrs_v4":["0.0.0.0/0"]"#,
+            r#""direct_cidrs_v4":["10.0.0.0/8\n"]"#,
+            r#""direct_cidrs_v4":["fd00::/8"]"#,
+            r#""direct_cidrs_v6":["10.0.0.0/8"]"#,
+            r#""direct_cidrs_v6":["::/0"]"#,
+            r#""direct_cidrs_v6":[true]"#,
+            r#""direct_cidrs_v6":["fd00::/129"]"#,
+            r#""direct_cidrs_v6":[],"direct_cidrs_v6":[] "#,
+            r#""direct_cidrs_v6":null"#,
+            r#""direct_cidrs_v7":[] "#,
+            r#""direct_offload":true,"action":"start""#,
+        ] {
+            let req = make_post(&format!(r#"{{"app":"mihomo",{fields}}}"#));
+            assert_eq!(handle_app_config_post(&req, Some(&root), &board, "invalid").status, 400, "{fields}");
+        }
+        let many = vec![r#""10.0.0.0/8""#; 4097].join(",");
+        let req = make_post(&format!(r#"{{"app":"mihomo","direct_cidrs_v4":[{many}]}}"#));
+        assert_eq!(handle_app_config_post(&req, Some(&root), &board, "limit").status, 400);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!root.join("tmp/ferro-net-tx/manifest.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn tailscale_dns_defaults_off_and_persists_explicit_choice() {

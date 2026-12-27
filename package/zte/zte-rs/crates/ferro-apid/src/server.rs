@@ -113,43 +113,45 @@ fn build_overview_payload_json(
     let (_, config_gen, _) = read_tx_health(sysroot);
     let (snap, hits) = shared.snapshots.get_or_refresh();
     let mut body = snap.to_json_with_gen(hits, now_ms, config_gen);
-    if sysroot.is_none() && body.ends_with('}') {
+    if body.ends_with('}') {
         let mut extras = String::new();
-        if let Some(home_json) = crate::live_hw::fetch_pon_home_json(sysroot) {
-            extras.push_str(",\"home\":");
-            extras.push_str(&home_json);
+        if sysroot.is_none() {
+            if let Some(home_json) = crate::live_hw::fetch_pon_home_json(sysroot) {
+                extras.push_str(",\"home\":");
+                extras.push_str(&home_json);
+            }
+            if let Some(npu_json) = crate::live_hw::fetch_npu_status_json(sysroot) {
+                extras.push_str(",\"npu_live\":");
+                extras.push_str(&npu_json);
+            }
+            if let Some(wifi7_json) = crate::live_hw::fetch_wifi7_status_json(sysroot) {
+                extras.push_str(",\"wifi7_live\":");
+                extras.push_str(&wifi7_json);
+            }
+            if let Some(lowlat_json) = crate::live_hw::fetch_lowlat_status_json(sysroot) {
+                extras.push_str(",\"lowlat_live\":");
+                extras.push_str(&lowlat_json);
+            }
+            if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
+                extras.push_str(",\"sqm_live\":");
+                extras.push_str(&sqm_json);
+                let (live_apps_json, live_apps_warming) =
+                    crate::live_hw::export_live_apps_json(sysroot, now_ms);
+                extras.push_str(",\"live_apps\":");
+                extras.push_str(&live_apps_json);
+                extras.push_str(",\"live_apps_warming\":");
+                extras.push_str(if live_apps_warming { "true" } else { "false" });
+            }
+            if let Some(hist_json) = crate::live_hw::export_wan_history_json(sysroot) {
+                extras.push_str(",\"traffic_history\":");
+                extras.push_str(&hist_json);
+            }
         }
-        if let Some(npu_json) = crate::live_hw::fetch_npu_status_json(sysroot) {
-            extras.push_str(",\"npu_live\":");
-            extras.push_str(&npu_json);
-        }
-        if let Some(wifi7_json) = crate::live_hw::fetch_wifi7_status_json(sysroot) {
-            extras.push_str(",\"wifi7_live\":");
-            extras.push_str(&wifi7_json);
-        }
-        if let Some(lowlat_json) = crate::live_hw::fetch_lowlat_status_json(sysroot) {
-            extras.push_str(",\"lowlat_live\":");
-            extras.push_str(&lowlat_json);
-        }
-        if let Some(sqm_json) = crate::live_hw::fetch_sqm_status_json(sysroot) {
-            extras.push_str(",\"sqm_live\":");
-            extras.push_str(&sqm_json);
-            let (live_apps_json, live_apps_warming) =
-                crate::live_hw::export_live_apps_json(sysroot, now_ms);
-            extras.push_str(",\"live_apps\":");
-            extras.push_str(&live_apps_json);
-            extras.push_str(",\"live_apps_warming\":");
-            extras.push_str(if live_apps_warming { "true" } else { "false" });
-        }
-        if let Some(hist_json) = crate::live_hw::export_wan_history_json(sysroot) {
-            extras.push_str(",\"traffic_history\":");
-            extras.push_str(&hist_json);
-        }
-        if !extras.is_empty() {
-            body.pop();
-            body.push_str(&extras);
-            body.push('}');
-        }
+        extras.push_str(",\"network_alerts\":");
+        extras.push_str(&crate::ipsec_gw::collect_network_alerts_json(sysroot));
+        body.pop();
+        body.push_str(&extras);
+        body.push('}');
     }
     body
 }
@@ -1122,6 +1124,8 @@ fn run_on_demand_sse_publisher(shared: Arc<SharedState>) {
     let mut prev_mask: TopicMask = 0;
     let mut last_ms = [0u64; 38];
     let mut last_hash = [0u64; 38];
+    let mut last_alerts_ms: u64 = 0;
+    let mut last_alerts_hash: Option<u64> = None;
     let mut next_wait = Duration::from_millis(1000);
 
     loop {
@@ -1137,6 +1141,30 @@ fn run_on_demand_sse_publisher(shared: Arc<SharedState>) {
         let now_ms = monotonic_ms();
         let sysroot = shared.snapshots.sysroot();
         let mut min_remaining_ms = u64::MAX;
+
+        if active_mask == 0 {
+            last_alerts_ms = 0;
+            last_alerts_hash = None;
+        } else if now_ms.saturating_sub(last_alerts_ms) >= OVERVIEW_SSE_INTERVAL_MS {
+            let alerts_json = crate::ipsec_gw::collect_network_alerts_json(sysroot);
+            let h = hash_json_ignoring_volatile_ts(&alerts_json);
+            let should_publish = match last_alerts_hash {
+                Some(prev_h) => prev_h != h,
+                None => alerts_json != "[]",
+            };
+            if should_publish {
+                shared.sse.publish(
+                    "network.alert",
+                    format!("{{\"network_alerts\":{alerts_json}}}"),
+                );
+            }
+            last_alerts_hash = Some(h);
+            last_alerts_ms = now_ms;
+            min_remaining_ms = min_remaining_ms.min(OVERVIEW_SSE_INTERVAL_MS);
+        } else {
+            min_remaining_ms = min_remaining_ms
+                .min(OVERVIEW_SSE_INTERVAL_MS.saturating_sub(now_ms.saturating_sub(last_alerts_ms)));
+        }
 
         for (i, spec) in SSE_TOPIC_SPECS.iter().enumerate() {
             let is_active = (active_mask & spec.bit) != 0;
@@ -2840,6 +2868,10 @@ fn dispatch_rest(
         ("POST", "/api/traffic/routing") => {
             handle_traffic_routing_set(req, &shared.tx_state_dir, &board, req_id)
         }
+        ("GET", "/api/traffic/npu") => crate::domains_ops::npu::get(sysroot, &board),
+        ("POST", "/api/traffic/npu") => {
+            crate::domains_ops::npu::post(req, &shared.tx_state_dir, &board, req_id)
+        }
         ("GET", "/api/traffic/qos") => {
             handle_traffic_qos_get(sysroot, &shared.tx_state_dir, &board)
         }
@@ -4328,6 +4360,58 @@ mod tests {
         assert!(!sock.exists());
         assert!(!ready.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overview_payload_exposes_unified_network_alerts_for_ipsec_and_proxy() {
+        let dir = PathBuf::from(format!("/tmp/ferro-apid-ov-alerts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/ipsec-gw")).unwrap();
+        fs::create_dir_all(dir.join("var/run/ferro")).unwrap();
+        fs::create_dir_all(dir.join("etc/ferro")).unwrap();
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::create_dir_all(dir.join("proc")).unwrap();
+
+        let mut cfg = ApidConfig::default();
+        cfg.socket_path = dir.join("apid.sock");
+        cfg.ready_marker_path = Some(dir.join("control-plane.ready"));
+        cfg.sysroot = Some(dir.clone());
+        cfg.blackbox_interval_ms = 200;
+        let handle = ApidServer::start(cfg).expect("start ApidServer");
+
+        // 1. Healthy baseline: network_alerts is []
+        let ov0 = build_overview_payload_json(&handle.shared, Some(&dir), 1000);
+        let j0 = ferro_common::json::JsonValue::parse(&ov0).expect("valid overview json");
+        assert_eq!(j0.get_array("network_alerts").map(|a| a.len()), Some(0));
+
+        // 2. Active IPsec blackhole + dead enabled sing-box -> both appear in GET /api/overview network_alerts
+        fs::write(dir.join("etc/ipsec-gw/enabled"), "").unwrap();
+        let now_sec = ferro_ipsec::status::unix_now_sec();
+        let alert = ferro_ipsec::status::TunnelAlertState::degraded_blackhole(
+            now_sec, "esp", 0, 2_584,
+        );
+        ferro_ipsec::status::save_tunnel_alert(&dir, &alert).unwrap();
+        fs::write(dir.join("usr/bin/sing-box"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            dir.join("etc/ferro/proxy-sing-box.json"),
+            r#"{"enabled":true,"mode":"tproxy"}"#,
+        )
+        .unwrap();
+
+        let ov1 = build_overview_payload_json(&handle.shared, Some(&dir), 2000);
+        let j1 = ferro_common::json::JsonValue::parse(&ov1).expect("valid overview json");
+        let alerts = j1.get_array("network_alerts").expect("network_alerts array");
+        assert_eq!(alerts.len(), 2, "got: {ov1}");
+        assert_eq!(alerts[0].get_str("source"), Some("ipsec_gw"));
+        assert_eq!(alerts[0].get_str("state"), Some("degraded_bypass"));
+        assert_eq!(alerts[0].get_str("tunnel_encap"), Some("esp"));
+        assert_eq!(alerts[0].get_u64("out_packets"), Some(2_584));
+        assert_eq!(alerts[1].get_str("source"), Some("proxy"));
+        assert_eq!(alerts[1].get_str("app"), Some("sing-box"));
+        assert_eq!(alerts[1].get_str("action_route"), Some("#security/proxy"));
+
+        handle.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }

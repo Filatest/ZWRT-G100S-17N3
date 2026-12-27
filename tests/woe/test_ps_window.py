@@ -9,8 +9,10 @@ import tempfile
 import unittest
 
 BASE = Path(__file__).resolve().parents[2]
-PATCH384, = (BASE / 'package/kernel/mac80211/patches/subsys').glob('384-*.patch')
-PATCH385, = (BASE / 'package/kernel/mac80211/patches/subsys').glob('385-*.patch')
+PATCHES = BASE / 'package/kernel/mac80211/patches/subsys'
+WINDOW_PATCHES = sorted(PATCHES.glob('38[45]-*.patch'))
+if WINDOW_PATCHES:
+    PATCH384, PATCH385 = WINDOW_PATCHES
 
 
 def apply_385_text(base_text, rel_path):
@@ -24,30 +26,31 @@ def apply_385_text(base_text, rel_path):
         return p.read_text()
 
 
-ROWS384 = '\n'.join(r[1:] for r in PATCH384.read_text().splitlines()
-                    if r.startswith('+') and not r.startswith('+++'))
-ROWS385 = '\n'.join(r[1:] for r in PATCH385.read_text().splitlines()
-                    if r.startswith('+') and not r.startswith('+++'))
-WINDOW = re.search(r'struct ieee80211_sta_ps_window \{.*?^\};',
-                   ROWS384, re.S | re.M)[0]
-assert 'bool pressure, critical_pressure, air;' in ROWS385
-WINDOW = WINDOW.replace('bool pressure, air;', 'bool pressure, critical_pressure, air;')
-CODE_BASE = re.search(r'^void ieee80211_sta_ps_window\([^;]*?\)\n\{.*?^\}',
-                      ROWS384, re.S | re.M)[0]
-assert 'window->critical_pressure = used >= capacity - capacity / 8 ||' in ROWS385
-CODE = CODE_BASE.replace(
-    'window->air = false;',
-    'window->critical_pressure = used >= capacity - capacity / 8 ||\n'
-    '\t\t\t\t    (used && ps_hold_pressure());\n'
-    '\twindow->air = false;'
-)
-WAKE_FN = re.search(r'^void ieee80211_sta_ps_wake_state\([^;]*?\)\n\{.*?^\}',
-                    ROWS385, re.S | re.M)[0]
-FENCE = ROWS385[ROWS385.index('static bool ps_flow_before('):
-                ROWS385.index('EXPORT_SYMBOL_GPL(ieee80211_sta_ps_before);')]
-PROBE_BASE = ROWS384[ROWS384.index('if (from_hold && airtime'):ROWS384.rindex('void ieee80211_sta_ps_window(')]
-assert 'READ_ONCE(tx.sta->ps_awake_probe) &&' in ROWS385
-PROBE = PROBE_BASE.replace('!READ_ONCE(tx.sta->ps_aql_limit)', 'READ_ONCE(tx.sta->ps_awake_probe)')
+if WINDOW_PATCHES:
+    ROWS384 = '\n'.join(r[1:] for r in PATCH384.read_text().splitlines()
+                        if r.startswith('+') and not r.startswith('+++'))
+    ROWS385 = '\n'.join(r[1:] for r in PATCH385.read_text().splitlines()
+                        if r.startswith('+') and not r.startswith('+++'))
+    WINDOW = re.search(r'struct ieee80211_sta_ps_window \{.*?^\};',
+                       ROWS384, re.S | re.M)[0]
+    assert 'bool pressure, critical_pressure, air;' in ROWS385
+    WINDOW = WINDOW.replace('bool pressure, air;', 'bool pressure, critical_pressure, air;')
+    CODE_BASE = re.search(r'^void ieee80211_sta_ps_window\([^;]*?\)\n\{.*?^\}',
+                          ROWS384, re.S | re.M)[0]
+    assert 'window->critical_pressure = used >= capacity - capacity / 8 ||' in ROWS385
+    CODE = CODE_BASE.replace(
+        'window->air = false;',
+        'window->critical_pressure = used >= capacity - capacity / 8 ||\n'
+        '\t\t\t\t    (used && ps_hold_pressure());\n'
+        '\twindow->air = false;'
+    )
+    WAKE_FN = re.search(r'^void ieee80211_sta_ps_wake_state\([^;]*?\)\n\{.*?^\}',
+                        ROWS385, re.S | re.M)[0]
+    FENCE = ROWS385[ROWS385.index('static bool ps_flow_before('):
+                    ROWS385.index('EXPORT_SYMBOL_GPL(ieee80211_sta_ps_before);')]
+    PROBE_BASE = ROWS384[ROWS384.index('if (from_hold && airtime'):ROWS384.rindex('void ieee80211_sta_ps_window(')]
+    assert 'READ_ONCE(tx.sta->ps_awake_probe) &&' in ROWS385
+    PROBE = PROBE_BASE.replace('!READ_ONCE(tx.sta->ps_aql_limit)', 'READ_ONCE(tx.sta->ps_awake_probe)')
 
 PRE = r"""
 #include <assert.h>
@@ -185,6 +188,39 @@ int main(void) {
 
 class PowerWindowTests(unittest.TestCase):
     def test_feedback_and_pressure(self):
+        if not WINDOW_PATCHES:
+            if __package__:
+                from . import test_ps_dispatch as dispatch
+            else:
+                import test_ps_dispatch as dispatch
+            # Pressure feedback now uses live TXQ depth and IDM/DMAD epochs,
+            # with a bounded deadline rather than a second host-side FIFO.
+            self.assertNotIn("ieee80211_sta_ps_window(", dispatch.LOGIC)
+            dispatch.run_dispatch(dispatch.TCF_SETUP + dispatch.TICK + r"""
+int main(void) {
+    attach();
+    struct mt7996_woe_ps_peer *p = &ctx.ps.peers[1];
+    for (unsigned i=0; i<3; i++) {
+        notify(&a,true,true); tick(0);
+        assert(target[17]);
+        stas[7].depth=MT7996_PS_LOW+1; notify(&a,false,true); tick(0);
+        tick(247);
+        assert(target[17] && p->pending && !p->hw_target_set && !ctx.ps.expired);
+        stas[7].depth=MT7996_PS_LOW; mock_hw.dmad_submitted++;
+        tick(1); assert(target[17] && p->pending && p->hw_target_set);
+        if (i < 2) {
+            mock_hw.dmad_consumed++; tick(1);
+            assert(!ctx.ps.expired && ctx.ps.clears==i+1 && !target[17] && !p->pending);
+        } else {
+            tick(1); assert(target[17] && p->pending && !ctx.ps.expired);
+            tick(1);
+            assert(ctx.ps.expired==1 && !target[17] && !p->pending);
+        }
+    }
+    finish(); return 0;
+}
+""")
+            return
         cc = shlex.split(os.environ.get('HOSTCC') or 'cc')
         with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / 'run'

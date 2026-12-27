@@ -24,9 +24,15 @@ use zte_sys::libc_ffi::{
 use crate::config::load_config;
 use crate::dataplane::{
     apply_nft_rules, discover_all_live_global_v6, discover_wan_devs, discover_wan_global_v6,
-    setup_routes, setup_xfrm_dev,
+    setup_routes, setup_routes_with_policy, setup_xfrm_dev, tunnel_peer_v4,
+    withdraw_bypass_policy_rules,
 };
+use crate::dns::{apply_dhcp_dns_state, apply_failopen_dns_state};
 use crate::lock::{acquire_ipsec_and_proxy_locks, acquire_ipsec_lock};
+use crate::status::{
+    clear_tunnel_alert, load_tunnel_alert, parse_swanctl_sas_detail, save_tunnel_alert,
+    unix_now_sec, TunnelAlertState,
+};
 use crate::swanctl::{
     active_swanctl_confs, align_all_swanctl_confs, discover_profile_endpoints,
     sync_runtime_strongswan_conf, SwanctlConn,
@@ -39,6 +45,10 @@ use crate::sys::{
 pub const WATCH_PID_FILE: &str = "/var/run/ferro-ipsec.pid";
 pub const DEBOUNCE_MS: u64 = 750;
 pub const HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
+pub const HEALTH_CHECK_INTERVAL_MS: u64 = 10_000;
+pub const BLACKHOLE_CONFIRM_INTERVAL_MS: u64 = 5_000;
+pub const BLACKHOLE_ZERO_RX_TX_MIN: u64 = 15;
+pub const BLACKHOLE_STALLED_RX_TX_MIN: u64 = 30;
 pub const WAITING_WAN_FALLBACK_MS: u64 = 30_000;
 pub const BACKOFF_SCHEDULE_MS: [u64; 6] = [2_000, 4_000, 8_000, 16_000, 32_000, 60_000];
 
@@ -80,6 +90,7 @@ pub enum WatchState {
     Handshaking,
     Established,
     Backoff,
+    DegradedBypass,
 }
 
 impl WatchState {
@@ -90,6 +101,7 @@ impl WatchState {
             Self::Handshaking => "Handshaking",
             Self::Established => "Established",
             Self::Backoff => "Backoff",
+            Self::DegradedBypass => "DegradedBypass",
         }
     }
 }
@@ -117,6 +129,9 @@ pub struct ReconcileProbe {
     pub wan_v4_dev: Option<String>,
     pub sa: SaProbe,
     pub dataplane_ok: bool,
+    pub encap_mode: &'static str,
+    pub in_packets: u64,
+    pub out_packets: u64,
 }
 
 /// Side-effect interface for `WatchMachine` (implemented by live router ops & host unit test mocks).
@@ -124,16 +139,34 @@ pub trait WatchOps {
     fn probe(&mut self) -> ReconcileProbe;
     fn ensure_dataplane(&mut self) -> Result<(), String>;
     fn initiate_tunnel(&mut self, terminate_first: bool) -> Result<SaProbe, String>;
+    fn enter_degraded_bypass(&mut self, alert: &TunnelAlertState) -> Result<(), String>;
+    fn exit_degraded_bypass(&mut self, recovered: &TunnelAlertState) -> Result<(), String>;
+    fn probe_tunnel_bidirectional(&mut self) -> bool;
+    fn wall_now_sec(&self) -> u64 {
+        unix_now_sec()
+    }
     fn log_transition(&mut self, from: WatchState, to: WatchState, reason: &str);
 }
 
-/// Pure, deterministic event-driven IPsec watchdog state machine.
+/// Pure, deterministic event-driven IPsec watchdog state machine with seamless fail-open
+/// (`DegradedBypass`) and automatic recovery on verified bidirectional tunnel restoration.
 pub struct WatchMachine {
     state: WatchState,
     debounce_until_ms: Option<u64>,
     retry_at_ms: Option<u64>,
     handshake_started_ms: Option<u64>,
+    health_check_at_ms: Option<u64>,
+    outage_since_ms: Option<u64>,
     backoff_step: usize,
+    fast_reneg_done: bool,
+    pending_blackhole: bool,
+    bypass_active: bool,
+    bypass_since_ts: u64,
+    bypass_last_in: Option<u64>,
+    last_sa_in: Option<u64>,
+    last_sa_out: Option<u64>,
+    tx_without_rx: u64,
+    zero_rx_strikes: u8,
     last_wan_v6: Option<Ipv6Addr>,
     last_wan_v4_dev: Option<String>,
     last_probed_wan: (Option<Ipv6Addr>, Option<String>),
@@ -148,12 +181,31 @@ impl Default for WatchMachine {
 
 impl WatchMachine {
     pub fn new() -> Self {
+        Self::with_initial_bypass(false, 0)
+    }
+
+    pub fn with_initial_bypass(bypass_active: bool, bypass_since_ts: u64) -> Self {
         Self {
-            state: WatchState::WaitingWan,
+            state: if bypass_active {
+                WatchState::DegradedBypass
+            } else {
+                WatchState::WaitingWan
+            },
             debounce_until_ms: None,
             retry_at_ms: None,
             handshake_started_ms: None,
+            health_check_at_ms: None,
+            outage_since_ms: None,
             backoff_step: 0,
+            fast_reneg_done: false,
+            pending_blackhole: false,
+            bypass_active,
+            bypass_since_ts,
+            bypass_last_in: None,
+            last_sa_in: None,
+            last_sa_out: None,
+            tx_without_rx: 0,
+            zero_rx_strikes: 0,
             last_wan_v6: None,
             last_wan_v4_dev: None,
             last_probed_wan: (None, None),
@@ -163,6 +215,10 @@ impl WatchMachine {
 
     pub fn state(&self) -> WatchState {
         self.state
+    }
+
+    pub fn is_bypass_active(&self) -> bool {
+        self.bypass_active
     }
 
     pub fn reconcile_count(&self) -> u64 {
@@ -202,9 +258,14 @@ impl WatchMachine {
             .handshake_started_ms
             .map(|start| start.saturating_add(HANDSHAKE_TIMEOUT_MS));
         let mut best: Option<u64> = None;
-        for cand in [self.debounce_until_ms, self.retry_at_ms, hs_deadline]
-            .into_iter()
-            .flatten()
+        for cand in [
+            self.debounce_until_ms,
+            self.retry_at_ms,
+            hs_deadline,
+            self.health_check_at_ms,
+        ]
+        .into_iter()
+        .flatten()
         {
             best = Some(match best {
                 Some(cur) => cur.min(cand),
@@ -226,8 +287,9 @@ impl WatchMachine {
         let hs_timeout_due = self
             .handshake_started_ms
             .is_some_and(|s| now_ms.saturating_sub(s) >= HANDSHAKE_TIMEOUT_MS);
+        let health_due = self.health_check_at_ms.is_some_and(|h| now_ms >= h);
 
-        if !debounce_due && !retry_due && !hs_timeout_due {
+        if !debounce_due && !retry_due && !hs_timeout_due && !health_due {
             return false;
         }
 
@@ -237,9 +299,66 @@ impl WatchMachine {
         if retry_due {
             self.retry_at_ms = None;
         }
+        if health_due {
+            self.health_check_at_ms = None;
+        }
 
         self.reconcile(now_ms, ops);
         true
+    }
+
+    fn reset_blackhole_trackers(&mut self) {
+        self.last_sa_in = None;
+        self.last_sa_out = None;
+        self.tx_without_rx = 0;
+        self.zero_rx_strikes = 0;
+        self.pending_blackhole = false;
+    }
+
+    /// Track CHILD_SA RX/TX progression while `Established`.
+    /// Returns `true` ONLY on sustained TX growth with zero RX growth (never on idle tunnels!).
+    fn update_blackhole_detector(&mut self, in_pkts: u64, out_pkts: u64) -> bool {
+        match (self.last_sa_in, self.last_sa_out) {
+            (Some(prev_in), Some(prev_out)) if out_pkts >= prev_out && in_pkts >= prev_in => {
+                if in_pkts > prev_in {
+                    self.last_sa_in = Some(in_pkts);
+                    self.last_sa_out = Some(out_pkts);
+                    self.tx_without_rx = 0;
+                    self.zero_rx_strikes = 0;
+                    self.fast_reneg_done = false;
+                    self.pending_blackhole = false;
+                    false
+                } else {
+                    let delta_out = out_pkts.saturating_sub(prev_out);
+                    self.last_sa_out = Some(out_pkts);
+                    if delta_out == 0 {
+                        // Idle tunnel with 0 TX growth must NEVER false-trigger.
+                        false
+                    } else {
+                        self.tx_without_rx = self.tx_without_rx.saturating_add(delta_out);
+                        self.zero_rx_strikes = self.zero_rx_strikes.saturating_add(1);
+                        let zero_rx = in_pkts == 0
+                            && self.zero_rx_strikes >= 2
+                            && self.tx_without_rx >= BLACKHOLE_ZERO_RX_TX_MIN;
+                        let stalled_rx = self.zero_rx_strikes >= 2
+                            && self.tx_without_rx >= BLACKHOLE_STALLED_RX_TX_MIN;
+                        zero_rx || stalled_rx
+                    }
+                }
+            }
+            _ => {
+                self.last_sa_in = Some(in_pkts);
+                self.last_sa_out = Some(out_pkts);
+                if in_pkts == 0 && out_pkts >= BLACKHOLE_ZERO_RX_TX_MIN {
+                    self.tx_without_rx = out_pkts;
+                    self.zero_rx_strikes = 1;
+                } else {
+                    self.tx_without_rx = 0;
+                    self.zero_rx_strikes = 0;
+                }
+                false
+            }
+        }
     }
 
     fn transition(&mut self, to: WatchState, reason: &str, ops: &mut dyn WatchOps) {
@@ -250,13 +369,113 @@ impl WatchMachine {
         }
     }
 
-    fn enter_backoff(&mut self, now_ms: u64, reason: &str, ops: &mut dyn WatchOps) {
+    fn schedule_retry(&mut self, now_ms: u64, to: WatchState, reason: &str, ops: &mut dyn WatchOps) {
         let idx = self.backoff_step.min(BACKOFF_SCHEDULE_MS.len() - 1);
         let delay = BACKOFF_SCHEDULE_MS[idx];
         self.backoff_step = (self.backoff_step + 1).min(BACKOFF_SCHEDULE_MS.len() - 1);
         self.handshake_started_ms = None;
+        self.health_check_at_ms = None;
         self.retry_at_ms = Some(now_ms.saturating_add(delay));
-        self.transition(WatchState::Backoff, reason, ops);
+        self.transition(to, reason, ops);
+    }
+
+    fn enter_backoff(&mut self, now_ms: u64, reason: &str, ops: &mut dyn WatchOps) {
+        self.schedule_retry(now_ms, WatchState::Backoff, reason, ops);
+    }
+
+    fn enter_degraded_bypass(
+        &mut self,
+        now_ms: u64,
+        alert: TunnelAlertState,
+        ops: &mut dyn WatchOps,
+    ) {
+        if !self.bypass_active {
+            if let Err(e) = ops.enter_degraded_bypass(&alert) {
+                if alert.is_blackhole() {
+                    self.pending_blackhole = true;
+                }
+                self.enter_backoff(now_ms, &format!("enter bypass failed: {e}"), ops);
+                return;
+            }
+            self.bypass_active = true;
+            self.pending_blackhole = false;
+            self.bypass_since_ts = alert.since_ts;
+            self.bypass_last_in = Some(alert.in_packets);
+        }
+        self.schedule_retry(now_ms, WatchState::DegradedBypass, &alert.reason, ops);
+    }
+
+    fn handle_initiate_failure(
+        &mut self,
+        now_ms: u64,
+        probe: &ReconcileProbe,
+        can_bypass: bool,
+        detail: &str,
+        ops: &mut dyn WatchOps,
+    ) {
+        if self.bypass_active {
+            self.schedule_retry(
+                now_ms,
+                WatchState::DegradedBypass,
+                &format!("IKE retry failed in bypass: {detail}"),
+                ops,
+            );
+        } else if can_bypass {
+            let alert = TunnelAlertState::degraded_down(
+                ops.wall_now_sec(),
+                detail,
+                probe.encap_mode,
+                probe.in_packets,
+                probe.out_packets,
+            );
+            self.enter_degraded_bypass(now_ms, alert, ops);
+        } else {
+            self.fast_reneg_done = true;
+            self.enter_backoff(now_ms, &format!("IKE initiation failed: {detail}"), ops);
+        }
+    }
+
+    fn restore_from_bypass(
+        &mut self,
+        now_ms: u64,
+        probe: &ReconcileProbe,
+        ops: &mut dyn WatchOps,
+    ) {
+        let recovered = TunnelAlertState::recovered(
+            self.bypass_since_ts,
+            ops.wall_now_sec(),
+            probe.encap_mode,
+            probe.in_packets,
+            probe.out_packets,
+        );
+        if let Err(e) = ops.exit_degraded_bypass(&recovered) {
+            self.schedule_retry(
+                now_ms,
+                WatchState::DegradedBypass,
+                &format!("bypass restore failed: {e}"),
+                ops,
+            );
+            return;
+        }
+        self.bypass_active = false;
+        self.bypass_last_in = None;
+        self.fast_reneg_done = false;
+        self.outage_since_ms = None;
+        self.backoff_step = 0;
+        self.handshake_started_ms = None;
+        self.retry_at_ms = None;
+        self.last_wan_v6 = probe.wan_v6;
+        self.last_wan_v4_dev = probe.wan_v4_dev.clone();
+        self.last_sa_in = Some(probe.in_packets);
+        self.last_sa_out = Some(probe.out_packets);
+        self.tx_without_rx = 0;
+        self.zero_rx_strikes = 0;
+        self.health_check_at_ms = Some(now_ms.saturating_add(HEALTH_CHECK_INTERVAL_MS));
+        self.transition(
+            WatchState::Established,
+            "IPsec tunnel verified bidirectional; restored from fail-open bypass",
+            ops,
+        );
     }
 
     fn reconcile(&mut self, now_ms: u64, ops: &mut dyn WatchOps) {
@@ -267,6 +486,11 @@ impl WatchMachine {
             self.debounce_until_ms = None;
             self.retry_at_ms = None;
             self.handshake_started_ms = None;
+            self.health_check_at_ms = None;
+            self.outage_since_ms = None;
+            self.fast_reneg_done = false;
+            self.bypass_active = false;
+            self.reset_blackhole_trackers();
             self.transition(WatchState::Disabled, "enabled flag removed", ops);
             return;
         }
@@ -285,6 +509,10 @@ impl WatchMachine {
             self.last_wan_v6 = probe.wan_v6;
             self.last_wan_v4_dev = probe.wan_v4_dev;
             self.handshake_started_ms = None;
+            self.health_check_at_ms = None;
+            self.outage_since_ms = None;
+            self.fast_reneg_done = false;
+            self.reset_blackhole_trackers();
             self.retry_at_ms = Some(now_ms.saturating_add(WAITING_WAN_FALLBACK_MS));
             self.transition(WatchState::WaitingWan, "waiting for WAN connectivity", ops);
             return;
@@ -296,6 +524,40 @@ impl WatchMachine {
             let local_v6_consistent =
                 local_v6.is_none() || probe.wan_v6.is_none() || local_v6 == probe.wan_v6;
             if v6_ok && local_v6_consistent && !wan_v6_rotated {
+                // In DegradedBypass: keep xfrm0/table42/nft healthy across WAN flaps, and
+                // auto-restore only after verified bidirectional traffic/probe.
+                if self.bypass_active {
+                    if !probe.dataplane_ok || wan_dev_changed {
+                        if let Err(e) = ops.ensure_dataplane() {
+                            self.schedule_retry(
+                                now_ms,
+                                WatchState::DegradedBypass,
+                                &format!("dataplane reconcile failed in bypass: {e}"),
+                                ops,
+                            );
+                            return;
+                        }
+                    }
+                    let rx_grew = self
+                        .bypass_last_in
+                        .is_some_and(|prev| probe.in_packets > prev)
+                        || (self.bypass_last_in.is_none() && probe.in_packets > 0);
+                    if rx_grew || ops.probe_tunnel_bidirectional() {
+                        self.restore_from_bypass(now_ms, &probe, ops);
+                        return;
+                    }
+                    self.bypass_last_in = Some(probe.in_packets);
+                    self.last_wan_v6 = probe.wan_v6;
+                    self.last_wan_v4_dev = probe.wan_v4_dev;
+                    self.schedule_retry(
+                        now_ms,
+                        WatchState::DegradedBypass,
+                        "tunnel still blackholed in fail-open bypass",
+                        ops,
+                    );
+                    return;
+                }
+
                 if !probe.dataplane_ok || wan_dev_changed {
                     if let Err(e) = ops.ensure_dataplane() {
                         self.enter_backoff(
@@ -306,17 +568,75 @@ impl WatchMachine {
                         return;
                     }
                 }
+
+                if self.update_blackhole_detector(probe.in_packets, probe.out_packets)
+                    || self.pending_blackhole
+                {
+                    self.last_wan_v6 = probe.wan_v6;
+                    self.last_wan_v4_dev = probe.wan_v4_dev;
+                    if !self.fast_reneg_done {
+                        // Allow 1 fast SA re-negotiation before failing open.
+                        self.fast_reneg_done = true;
+                        self.reset_blackhole_trackers();
+                        self.health_check_at_ms = None;
+                        match ops.initiate_tunnel(true) {
+                            Ok(SaProbe::Established { .. }) => {
+                                self.backoff_step = 0;
+                                self.handshake_started_ms = None;
+                                self.retry_at_ms = None;
+                                self.last_sa_in = Some(0);
+                                self.last_sa_out = Some(0);
+                                self.health_check_at_ms =
+                                    Some(now_ms.saturating_add(BLACKHOLE_CONFIRM_INTERVAL_MS));
+                                self.transition(
+                                    WatchState::Established,
+                                    "fast SA renegotiation after suspected blackhole",
+                                    ops,
+                                );
+                                return;
+                            }
+                            Ok(SaProbe::Connecting { .. }) => {
+                                self.handshake_started_ms = Some(now_ms);
+                                self.retry_at_ms = None;
+                                self.transition(
+                                    WatchState::Handshaking,
+                                    "fast SA renegotiation handshaking",
+                                    ops,
+                                );
+                                return;
+                            }
+                            Ok(SaProbe::Down) | Err(_) => {}
+                        }
+                    }
+                    let alert = TunnelAlertState::degraded_blackhole(
+                        ops.wall_now_sec(),
+                        probe.encap_mode,
+                        probe.in_packets,
+                        probe.out_packets,
+                    );
+                    self.enter_degraded_bypass(now_ms, alert, ops);
+                    return;
+                }
+
                 self.last_wan_v6 = probe.wan_v6;
                 self.last_wan_v4_dev = probe.wan_v4_dev;
                 self.backoff_step = 0;
+                self.outage_since_ms = None;
                 self.handshake_started_ms = None;
                 self.retry_at_ms = None;
+                let next_iv = if self.zero_rx_strikes > 0 || self.fast_reneg_done {
+                    BLACKHOLE_CONFIRM_INTERVAL_MS
+                } else {
+                    HEALTH_CHECK_INTERVAL_MS
+                };
+                self.health_check_at_ms = Some(now_ms.saturating_add(next_iv));
                 self.transition(WatchState::Established, "IPsec SA established", ops);
                 return;
             }
         }
 
         // Never prematurely terminate an in-flight CONNECTING SA unless WAN IP changed or >15s timeout!
+        let mut was_connecting_timeout = false;
         if let SaProbe::Connecting { local_v6, age_secs } = probe.sa {
             let v6_mismatch = probe.ipv6_only
                 && local_v6.is_some()
@@ -328,58 +648,114 @@ impl WatchMachine {
                 .unwrap_or(0);
             let timed_out = tracked_elapsed >= HANDSHAKE_TIMEOUT_MS
                 || age_secs.saturating_mul(1000) >= HANDSHAKE_TIMEOUT_MS;
+            was_connecting_timeout = timed_out;
 
             if !wan_v6_rotated && !v6_mismatch && !timed_out {
                 if !probe.dataplane_ok || wan_dev_changed {
                     if let Err(e) = ops.ensure_dataplane() {
-                        self.enter_backoff(
-                            now_ms,
-                            &format!("dataplane reconcile failed: {e}"),
-                            ops,
-                        );
+                        if self.bypass_active {
+                            self.schedule_retry(
+                                now_ms,
+                                WatchState::DegradedBypass,
+                                &format!("dataplane reconcile failed in bypass: {e}"),
+                                ops,
+                            );
+                        } else {
+                            self.enter_backoff(
+                                now_ms,
+                                &format!("dataplane reconcile failed: {e}"),
+                                ops,
+                            );
+                        }
                         return;
                     }
                 }
                 if self.handshake_started_ms.is_none() {
                     self.handshake_started_ms = Some(now_ms);
                 }
+                if self.outage_since_ms.is_none() {
+                    self.outage_since_ms = Some(now_ms);
+                }
                 self.last_wan_v6 = probe.wan_v6;
                 self.last_wan_v4_dev = probe.wan_v4_dev;
-                self.transition(WatchState::Handshaking, "IKE handshake in progress", ops);
+                self.health_check_at_ms = None;
+                if self.bypass_active {
+                    self.retry_at_ms = Some(now_ms.saturating_add(HANDSHAKE_TIMEOUT_MS));
+                } else {
+                    self.transition(WatchState::Handshaking, "IKE handshake in progress", ops);
+                }
                 return;
             }
         }
 
-        if let Err(e) = ops.ensure_dataplane() {
-            self.enter_backoff(now_ms, &format!("dataplane reconcile failed: {e}"), ops);
-            return;
+        if !self.bypass_active || !probe.dataplane_ok || wan_dev_changed {
+            if let Err(e) = ops.ensure_dataplane() {
+                if self.bypass_active {
+                    self.schedule_retry(
+                        now_ms,
+                        WatchState::DegradedBypass,
+                        &format!("dataplane reconcile failed in bypass: {e}"),
+                        ops,
+                    );
+                } else {
+                    self.enter_backoff(now_ms, &format!("dataplane reconcile failed: {e}"), ops);
+                }
+                return;
+            }
         }
 
         // Record applied WAN state only after dataplane reconciliation succeeded.
         self.last_wan_v6 = probe.wan_v6;
-        self.last_wan_v4_dev = probe.wan_v4_dev;
+        self.last_wan_v4_dev = probe.wan_v4_dev.clone();
+        let outage_start = *self.outage_since_ms.get_or_insert(now_ms);
+        let can_bypass = was_connecting_timeout
+            || now_ms.saturating_sub(outage_start) >= HANDSHAKE_TIMEOUT_MS
+            || self.fast_reneg_done;
 
-        // On attempt 1 (`backoff_step == 0`) with `SaProbe::Down`, initiate without terminating so
-        // a live childless IKE_SA can bring up its missing child cleanly; on retry (`backoff_step > 0`),
-        // terminate+reinitiate any wedged IKE_SA.
-        let need_terminate = !matches!(probe.sa, SaProbe::Down) || self.backoff_step > 0;
+        // Attempt 1 (`backoff_step == 0`) with `SaProbe::Down` initiates without terminating so
+        // a live childless IKE_SA brings up its child cleanly; retries terminate wedged IKE_SA.
+        let need_terminate =
+            !matches!(probe.sa, SaProbe::Down) || self.backoff_step > 0 || self.bypass_active;
         match ops.initiate_tunnel(need_terminate) {
             Ok(SaProbe::Established { .. }) => {
-                self.backoff_step = 0;
-                self.handshake_started_ms = None;
-                self.retry_at_ms = None;
-                self.transition(WatchState::Established, "IPsec SA established", ops);
+                if self.bypass_active {
+                    if ops.probe_tunnel_bidirectional() {
+                        self.restore_from_bypass(now_ms, &probe, ops);
+                    } else {
+                        self.schedule_retry(
+                            now_ms,
+                            WatchState::DegradedBypass,
+                            "SA re-established but bidirectional probe failed",
+                            ops,
+                        );
+                    }
+                } else {
+                    self.backoff_step = 0;
+                    self.outage_since_ms = None;
+                    self.fast_reneg_done = false;
+                    self.handshake_started_ms = None;
+                    self.retry_at_ms = None;
+                    self.last_sa_in = Some(0);
+                    self.last_sa_out = Some(0);
+                    self.tx_without_rx = 0;
+                    self.zero_rx_strikes = 0;
+                    self.health_check_at_ms = Some(now_ms.saturating_add(HEALTH_CHECK_INTERVAL_MS));
+                    self.transition(WatchState::Established, "IPsec SA established", ops);
+                }
             }
             Ok(SaProbe::Connecting { .. }) => {
                 self.handshake_started_ms = Some(now_ms);
                 self.retry_at_ms = None;
-                self.transition(WatchState::Handshaking, "IKE handshake initiated", ops);
+                self.health_check_at_ms = None;
+                if !self.bypass_active {
+                    self.transition(WatchState::Handshaking, "IKE handshake initiated", ops);
+                }
             }
             Ok(SaProbe::Down) => {
-                self.enter_backoff(now_ms, "IKE initiation did not establish SA", ops);
+                self.handle_initiate_failure(now_ms, &probe, can_bypass, "SA 未建立", ops);
             }
             Err(e) => {
-                self.enter_backoff(now_ms, &format!("IKE initiation failed: {e}"), ops);
+                self.handle_initiate_failure(now_ms, &probe, can_bypass, &e, ops);
             }
         }
     }
@@ -455,10 +831,12 @@ struct LiveWatchOps<'a> {
     conns: Vec<SwanctlConn>,
     remotes_v4: Vec<std::net::Ipv4Addr>,
     remotes_v6: Vec<Ipv6Addr>,
+    bypass_active: bool,
 }
 
 impl<'a> LiveWatchOps<'a> {
     fn new(root: &'a Path, runner: &'a dyn CmdRunner, npu: &'a dyn NpuCtl) -> Self {
+        let bypass_active = load_tunnel_alert(root).is_some_and(|a| a.active);
         Self {
             root,
             runner,
@@ -466,6 +844,7 @@ impl<'a> LiveWatchOps<'a> {
             conns: Vec::new(),
             remotes_v4: Vec::new(),
             remotes_v6: Vec::new(),
+            bypass_active,
         }
     }
 
@@ -495,7 +874,17 @@ impl WatchOps for LiveWatchOps<'_> {
                 wan_v4_dev: None,
                 sa: SaProbe::Down,
                 dataplane_ok: false,
+                encap_mode: "unknown",
+                in_packets: 0,
+                out_packets: 0,
             };
+        }
+
+        // Clean up expired resolved toast alerts silently in background.
+        if let Some(alert) = load_tunnel_alert(self.root) {
+            if !alert.active && !alert.is_visible_at(unix_now_sec()) {
+                clear_tunnel_alert(self.root);
+            }
         }
 
         let cfg = load_config(self.root).unwrap_or_default();
@@ -522,6 +911,7 @@ impl WatchOps for LiveWatchOps<'_> {
             .map(|o| o.stdout)
             .unwrap_or_default();
         let sa = parse_sa_probe(&sa_out);
+        let sa_detail = parse_swanctl_sas_detail(&sa_out);
 
         let xfrm_ok = self
             .runner
@@ -540,6 +930,9 @@ impl WatchOps for LiveWatchOps<'_> {
             wan_v4_dev: wan_devs.v4_dev,
             sa,
             dataplane_ok: xfrm_ok && nft_ok,
+            encap_mode: sa_detail.encap_mode,
+            in_packets: sa_detail.in_packets,
+            out_packets: sa_detail.out_packets,
         }
     }
 
@@ -552,12 +945,13 @@ impl WatchOps for LiveWatchOps<'_> {
         self.npu.disarm_tun(self.root)?;
         let wan_devs = discover_wan_devs(&cfg, self.runner);
         setup_xfrm_dev(&cfg, &wan_devs, self.runner)?;
-        setup_routes(
+        setup_routes_with_policy(
             self.root,
             &cfg,
             &self.remotes_v4,
             &self.remotes_v6,
             self.runner,
+            !self.bypass_active,
         )?;
         apply_nft_rules(
             self.root,
@@ -567,7 +961,9 @@ impl WatchOps for LiveWatchOps<'_> {
             self.runner,
         )?;
         let _ = sync_runtime_strongswan_conf(self.root);
-        let _ = crate::dns::ensure_dhcp_dns_converged(self.root, &cfg, self.runner);
+        if !self.bypass_active {
+            let _ = crate::dns::ensure_dhcp_dns_converged(self.root, &cfg, self.runner);
+        }
         Ok(())
     }
 
@@ -637,6 +1033,57 @@ impl WatchOps for LiveWatchOps<'_> {
             .map(|o| o.stdout)
             .unwrap_or_default();
         Ok(parse_sa_probe(&sa_out))
+    }
+
+    fn enter_degraded_bypass(&mut self, alert: &TunnelAlertState) -> Result<(), String> {
+        let _lock = acquire_ipsec_lock(self.root)?;
+        let cfg = load_config(self.root)?;
+        withdraw_bypass_policy_rules(&cfg, self.runner);
+        let _ = apply_failopen_dns_state(self.root, &cfg, self.runner);
+        save_tunnel_alert(self.root, alert)?;
+        self.bypass_active = true;
+        Ok(())
+    }
+
+    fn exit_degraded_bypass(&mut self, recovered: &TunnelAlertState) -> Result<(), String> {
+        let _locks = acquire_ipsec_and_proxy_locks(self.root)?;
+        if !resolve_root(self.root, "/etc/ipsec-gw/enabled").exists() {
+            self.bypass_active = false;
+            return Ok(());
+        }
+        let cfg = load_config(self.root)?;
+        self.npu.disarm_tun(self.root)?;
+        let wan_devs = discover_wan_devs(&cfg, self.runner);
+        setup_xfrm_dev(&cfg, &wan_devs, self.runner)?;
+        setup_routes(
+            self.root,
+            &cfg,
+            &self.remotes_v4,
+            &self.remotes_v6,
+            self.runner,
+        )?;
+        apply_nft_rules(
+            self.root,
+            &cfg,
+            &self.remotes_v4,
+            &self.remotes_v6,
+            self.runner,
+        )?;
+        let _ = sync_runtime_strongswan_conf(self.root);
+        apply_dhcp_dns_state(self.root, &cfg, self.runner)?;
+        save_tunnel_alert(self.root, recovered)?;
+        self.bypass_active = false;
+        Ok(())
+    }
+
+    fn probe_tunnel_bidirectional(&mut self) -> bool {
+        let cfg = load_config(self.root).unwrap_or_default();
+        let target = tunnel_peer_v4(&cfg)
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "1.1.1.1".to_string());
+        self.runner
+            .run("ping", &["-c", "1", "-W", "2", "-I", "xfrm0", &target], 3_000)
+            .is_ok_and(|o| o.code == 0)
     }
 
     fn log_transition(&mut self, from: WatchState, to: WatchState, reason: &str) {
@@ -861,7 +1308,11 @@ pub fn run_watch_daemon(root: &Path) -> Result<(), String> {
     let runner = RealCmdRunner;
     let npu = RealNpuCtl;
     let mut ops = LiveWatchOps::new(root, &runner, &npu);
-    let mut machine = WatchMachine::new();
+    let initial_alert = load_tunnel_alert(root);
+    let mut machine = WatchMachine::with_initial_bypass(
+        initial_alert.as_ref().is_some_and(|a| a.active),
+        initial_alert.as_ref().map_or(0, |a| a.since_ts),
+    );
     machine.schedule_immediate(clock.now_ms());
 
     loop {

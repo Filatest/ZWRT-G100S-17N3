@@ -114,8 +114,92 @@ static void test_reports(void)
 	assert(nd.tx_status[0] == '\0');
 }
 
+static void record_prune(void *ctx, const uint8_t al[6], uint8_t mask, uint64_t cutoff)
+{
+	(void)al;
+	assert(mask == ZMESH_CLI_SRC_OEM_WIFI);
+	*(uint64_t *)ctx = cutoff;
+}
+
+static void test_mapd_grace(void)
+{
+	static struct tp_peer_ctx peer;
+	uint64_t cutoff = 0;
+	struct zmesh_mod_host_api host = {
+		.now_ms = 100000ULL, .host_ctx = &cutoff, .prune_node_clients = record_prune
+	};
+	const char *json = "{\"mapd\":{\"wlan_sta_list_5g\":[]}}";
+	const char *other = "{\"mapd\":{\"status\":1}}";
+	struct tp_jval list, status;
+
+	assert(tp_js_parse(json, json + strlen(json), &list, 0));
+	assert(tp_js_parse(other, other + strlen(other), &status, 0));
+	tp_parse_mapd_json(&host, &peer, &list);
+	assert(!peer.has_mapd_seen && cutoff == 0U);
+	peer.has_mapd_seen = true;
+	peer.sta_cache[0].from_mapd = true;
+	tp_parse_mapd_json(&host, &peer, &status);
+	assert(peer.sta_cache[0].from_mapd && cutoff == 0U);
+	tp_parse_mapd_json(&host, &peer, &list);
+	assert(!peer.sta_cache[0].from_mapd && cutoff == 55000ULL);
+}
+
+/* Two complete, separately authenticated TLVs, using only local test data. */
+static size_t make_fragment(uint8_t *out, uint8_t fid, const uint8_t src[6],
+			    const uint8_t dst[6], uint8_t value)
+{
+	uint8_t aad[37] = { 0 }, hdr[6] = { 1, 0, 37, 0, 41, 1 };
+	uint8_t plain[7] = { 1, 0, 1, value, 0, 0, 0 };
+	uint8_t body[9 + sizeof(plain) + 16] = { 0 };
+	size_t off = 22U;
+
+	memcpy(aad, dst, 6U);
+	memcpy(aad + 6U, src, 6U);
+	tp_wr_be16(aad + 12U, ZMESH_ETH_P_1905);
+	tp_wr_be16(aad + 16U, ZMESH_CMDU_VENDOR_SPECIFIC);
+	tp_wr_be16(aad + 18U, 7U);
+	aad[20] = fid;
+	aad[21] = fid ? ZMESH_1905_FLAG_LAST_FRAG : 0U;
+	assert(tp_tlv_put_vendor_sub(aad, sizeof(aad), &off, 0x59U, hdr, sizeof(hdr)));
+	assert(off == sizeof(aad));
+	tp_wr_le64(body, 100U + fid);
+	assert(zmesh_aes128_ccm_encrypt(g_tp.ucast_key, body, 8U, aad, sizeof(aad),
+				       plain, sizeof(plain), body + 9U,
+				       body + 9U + sizeof(plain), 16U) == 0);
+	off = 15U;
+	memcpy(out, aad + 22U, off);
+	assert(tp_tlv_put_vendor_sub(out, 64U, &off, 0x58U, body, sizeof(body)));
+	return off;
+}
+
+static void test_authenticated_fragments(void)
+{
+	struct zmesh_mod_host_api host = { .local_al_mac = { 2, 0, 0, 0, 0, 1 } };
+	const uint8_t src[6] = { 2, 0, 0, 0, 0, 2 };
+	const uint8_t want[] = { 1, 0, 1, 11, 1, 0, 1, 22 };
+	uint8_t wire[128], plain[32];
+	size_t n, len = 0;
+	uint64_t pn = 0;
+	bool mcast = true;
+
+	tp_ensure_keys();
+	n = make_fragment(wire, 0, src, host.local_al_mac, 11);
+	n += make_fragment(wire + n, 1, src, host.local_al_mac, 22);
+#define READ_CMDU(sz, cap) tp_try_decrypt_cmdu(&host, src, ZMESH_CMDU_VENDOR_SPECIFIC, \
+	7U, ZMESH_1905_FLAG_LAST_FRAG, wire, (sz), plain, (cap), &len, &pn, &mcast)
+	assert(READ_CMDU(n, sizeof(plain)));
+	assert(!mcast && pn == 101U && len == sizeof(want) && !memcmp(plain, want, len));
+	assert(!READ_CMDU(n, sizeof(want) - 1U));
+	assert(!READ_CMDU(n - 1U, sizeof(plain)));
+	wire[n - 1U] ^= 1U;
+	assert(!READ_CMDU(n, sizeof(plain)));
+#undef READ_CMDU
+}
+
 int main(void)
 {
+	test_mapd_grace();
+	test_authenticated_fragments();
 	test_radio_actions();
 	test_reports();
 	printf("test_tpds_radio: OK\n");

@@ -432,7 +432,8 @@ class ReleaseTests(unittest.TestCase):
             stale = {**files, VERIFY["CORE"]: files[VERIFY["CORE"]].replace(marker, b"")}
             with self.subTest(stale_marker=marker), self.assertRaises(ValueError):
                 check(listing, stale.__getitem__)
-        for bad in ("www/cgi-bin/luci", "etc/modules.d/40-ksmbd", "etc/modules.d/50-ntfs3",
+        for bad in ("www/cgi-bin/luci", "usr/share/luci/menu.d/luci-app-ttyd.json",
+                    "usr/share/luci/menu.d/zwrt-ttyd.json", "etc/modules.d/40-ksmbd", "etc/modules.d/50-ntfs3",
                     "etc/uci-defaults/95-g100s-17n3-defaults", "etc/uci-defaults/96-ferro-apid",
                     "etc/uci-defaults/96-g100s-wifi-mesh", "etc/uci-defaults/09_istoreos"):
             with self.subTest(obsolete=bad), self.assertRaises(ValueError):
@@ -477,8 +478,8 @@ class ReleaseTests(unittest.TestCase):
 
     def companion_fixture(self, suffix="", compress=bytes):
         pkg = "kmod-zte-zx279201"
-        version = "7.3.10-r31"
-        kernel = "7.3.10~" + "a" * 32 + "-r31"
+        version = "7.3.10-r32"
+        kernel = "7.3.10~" + "a" * 32 + "-r32"
         files = {}
         for path in (VERIFY["AUTOLOAD"], VERIFY["BOOT"]):
             files[path] = b"spi-zx279133-ssp\nzx279201\n"
@@ -541,21 +542,21 @@ class ReleaseTests(unittest.TestCase):
 
     def test_lan1_manifest(self):
         _, packages = self.companion_fixture()
-        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r31"
-        packages["kmod-zte-zx279201"] = "7.3.10-r31"
+        packages["kernel"] = "7.3.10~" + "a" * 32 + "-r32"
+        packages["kmod-zte-zx279201"] = "7.3.10-r32"
         for name, ver in (
             ("kmod-mt7996e", "7.3.10.2026.03.19~39c960c3-r33"),
-            ("kmod-zte-npu", "7.3.10-r31"),
-            ("kmod-zte-npu-pon", "7.3.10-r31"),
-            ("kmod-nf-flow", "7.3.10-r31"),
-            ("kmod-nft-offload", "7.3.10-r31"),
+            ("kmod-zte-npu", "7.3.10-r32"),
+            ("kmod-zte-npu-pon", "7.3.10-r32"),
+            ("kmod-nf-flow", "7.3.10-r32"),
+            ("kmod-nft-offload", "7.3.10-r32"),
             ("kmod-cfg80211", "7.3.10.6.18.55-r16"),
             ("kmod-mac80211", "7.3.10.6.18.55-r16"),
-            ("kmod-fs-ksmbd", "7.3.10-r31"),
-            ("kmod-fs-cifs", "7.3.10-r31"),
-            ("kmod-fs-netfs", "7.3.10-r31"),
-            ("kmod-fs-ntfs3", "7.3.10-r31"),
-            ("kmod-npu-tun", "7.3.10-r31"),
+            ("kmod-fs-ksmbd", "7.3.10-r32"),
+            ("kmod-fs-cifs", "7.3.10-r32"),
+            ("kmod-fs-netfs", "7.3.10-r32"),
+            ("kmod-fs-ntfs3", "7.3.10-r32"),
+            ("kmod-npu-tun", "7.3.10-r32"),
             ("wpad-openssl", "2025.08.26-r21"),
             ("hostapd-common", "2025.08.26-r21"),
             ("wifi-scripts", "1.0-r8"),
@@ -576,12 +577,12 @@ class ReleaseTests(unittest.TestCase):
             ("zte-wifi7-runtime", "3.3.1-r22"),
             ("zte-roam-runtime", "1.0.0-r5"),
             ("zte-iptv-runtime", "2.0.0-r15"),
-            ("zte-iptv-omcproxy", "1.0.0-r7"),
+            ("zte-iptv-omcproxy", "1.0.0-r8"),
             ("zte-iptv-msd", "1.0.0-r6"),
             ("sqm-npu-policy", "31"),
-            ("zmeshd", "3.0.0-r17"),
-            ("zmeshd-ir", "3.0.0-r17"),
-            ("zmesh-ctl", "3.0.0-r17"),
+            ("zmeshd", "1.1.0-r23"),
+            ("zmeshd-ir", "1.1.0-r23"),
+            ("zmesh-ctl", "1.1.0-r23"),
             ("zmesh-agent", "3.0.0-r8"),
             ("zte-fttrd", "1.0.0-r23"),
             ("ferro-ipsec-gw", "1.0.0-r7"),
@@ -604,7 +605,7 @@ class ReleaseTests(unittest.TestCase):
                      "kmod-nf-flow", "kmod-nft-offload", "kmod-npu-tun", "kmod-fs-ksmbd",
                      "kmod-cfg80211", "kmod-mac80211", "wpad-openssl", "hostapd-common", "firewall4",
                      "kmod-mt7996e", "zte-miniolt", "zte-pon-tools", "zte-fttrd", "ferro-ipsec-gw",
-                     "zte-iptv-msd", "zte-iptv-omcproxy", "zmeshd", "odhcpd-ipv6only"):
+                     "zte-iptv-msd", "zte-iptv-omcproxy", "zmeshd", "zmeshd-ir", "zmesh-ctl", "odhcpd-ipv6only"):
             with self.subTest(stale=name):
                 version, release = packages[name].rsplit("-r", 1)
                 stale = {**packages, name: f"{version}-r{int(release) - 1}"}
@@ -674,12 +675,12 @@ class ReleaseTests(unittest.TestCase):
                 for p in sorted(d.iterdir())))
             return d, key, json.dumps({"packages": rows}).encode()
 
-        kver = "7.3.10~" + "a" * 32 + "-r31"
+        kver = "7.3.10~" + "a" * 32 + "-r32"
         base_rows = [
             {"name": "kernel", "version": kver, "arch": "aarch64_cortex-a53", "depends": []},
-            {"name": "kmod-ipt-core", "version": "7.3.10-r31", "arch": "aarch64_cortex-a53",
+            {"name": "kmod-ipt-core", "version": "7.3.10-r32", "arch": "aarch64_cortex-a53",
              "depends": [f"kernel={kver}"]},
-            {"name": "kmod-fs-btrfs", "version": "7.3.10-r31", "arch": "aarch64_cortex-a53",
+            {"name": "kmod-fs-btrfs", "version": "7.3.10-r32", "arch": "aarch64_cortex-a53",
              "depends": [f"kernel={kver}"]},
             *(
                 {"name": pkg, "version": "1.8.10-r4", "arch": "aarch64_cortex-a53", "depends": ["libc"]}
@@ -692,7 +693,7 @@ class ReleaseTests(unittest.TestCase):
         ]
         d, key, payload = make_feed([dict(r) for r in base_rows])
         with patch("subprocess.check_output", return_value=payload), patch("subprocess.run"):
-            VERIFY["check_feed"](d, "apk", key, {"kernel": kver, "kmod-ipt-core": "7.3.10-r31"})
+            VERIFY["check_feed"](d, "apk", key, {"kernel": kver, "kmod-ipt-core": "7.3.10-r32"})
 
         with self.subTest(case="reject_unlisted_userspace_apk"):
             bad = [dict(r) for r in base_rows] + [

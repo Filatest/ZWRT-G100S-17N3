@@ -5,8 +5,8 @@ The single-entry policy is:
 - custom pages own their navigation path (admin/zwrt-home, admin/ont/*),
 - overlapping stock LuCI/iStoreOS entries stay routable but hidden from the
   sidebar and quick search by luci-theme-zwrt/menu-zwrt.js,
-- the stock ttyd menu descriptor is removed at build time so only the
-  base-files zwrt-ttyd.json registers admin/services/ttyd.
+- ttyd is owned by the native network toolbox. No stock or board LuCI
+  descriptor may register a parallel entry in a FerroOS image.
 """
 import json
 from pathlib import Path
@@ -74,13 +74,14 @@ class MenuDedup(unittest.TestCase):
 
     def test_ttyd_has_one_menu_registration(self):
         nodes = menu_nodes()
-        for route in ("admin/services/ttyd", "admin/services/ttyd/ttyd", "admin/services/ttyd/config"):
-            owners = [src for src, _ in nodes.get(route, [])]
-            self.assertEqual(len(owners), 1, route + " must be defined once: %r" % owners)
-            self.assertTrue(owners[0].endswith("target/linux/zte/zx279133/base-files/usr/share/luci/menu.d/zwrt-ttyd.json"),
-                            route + " must come from base-files zwrt-ttyd.json")
-        ttyd = nodes["admin/services/ttyd/config"][0][1]
-        self.assertEqual(ttyd["action"], {"type": "view", "path": "ttyd/zwrt-config"})
+        self.assertFalse([r for r in nodes if r == "admin/services/ttyd" or r.startswith("admin/services/ttyd/")])
+        web = ZTE / "ferro-web/src"
+        router = (web / "lib/router.js").read_text()
+        services = (web / "views/services/index.js").read_text()
+        self.assertEqual(router.count("{ id: 'tools', route: 'services/tools'"), 1)
+        self.assertIn("'services/terminal': 'services/tools'", router)
+        self.assertEqual(services.count("const ttydCard ="), 1)
+        self.assertIn("/api/system/services/ttyd/start", services)
 
     def test_build_removes_and_verifies_absent_stock_ttyd_menu(self):
         prep = PREPARE_TTYD.read_text(encoding="utf-8")
@@ -88,14 +89,15 @@ class MenuDedup(unittest.TestCase):
         self.assertIn('rm -f "$menu"', prep)
         verify = VERIFY.read_text(encoding="utf-8")
         self.assertNotIn('"usr/share/luci/menu.d/luci-app-ttyd.json",\n', verify)
-        self.assertIn("Stock luci-app-ttyd menu registration must be removed", verify)
-        self.assertIn("zwrt-ttyd.json", verify)
+        self.assertIn('"squashfs-root/usr/share/luci/"', verify)
+        self.assertIn("Forbidden legacy LuCI/iStoreOS runtime artifact", verify)
 
     def test_relay_verify_accepts_no_stock_ttyd_menu_and_rejects_it(self):
         # runpy executes only constants/function definitions (no image I/O at import time).
         import runpy
         verify = runpy.run_path(str(VERIFY))
         self.assertNotIn("usr/share/luci/menu.d/luci-app-ttyd.json", verify["WORLD_FILES"])
+        self.assertNotIn("usr/share/luci/menu.d/zwrt-ttyd.json", verify["WORLD_FILES"])
         # Keep a source-level contract too: the mock test in tests/release/test_dual.py
         # covers the positive/negative rootfs listing paths.
 

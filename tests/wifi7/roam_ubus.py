@@ -219,14 +219,15 @@ int main(void) {
     assert(!strcmp(a.ubus.obj.name,"hostapd.fixture0"));
     assert(!strcmp(b.ubus.obj.name,"hostapd.fixture0.link1"));
     a.mlo_probe.steered=12; a.mlo_probe.fallback_admit=7;
-    status(&a); assert(n_stats==2 && steered==12 && fallback==7);
+    /* Retired steering counters must not leak back into either link status. */
+    status(&a); assert(!n_stats && !steered && !fallback);
     assert(!link && !strcmp(ifname,cfg.iface) && !strcmp(bssid,"first"));
     assert(!strcmp(ap_state,"ENABLED") && !cac_active && dtim==1 && !uapsd);
     cfg.dtim_period=3; cfg.wmm_uapsd=1;
     status(&b); assert(link==1 && !strcmp(ifname,cfg.iface) && !strcmp(bssid,"second"));
     assert(!strcmp(ap_state,"DFS") && cac_active && dtim==3 && uapsd==1);
     assert(n_addr==3 && n_if==2 && n_id==2);
-    assert(n_stats==4 && !steered && !fallback);
+    assert(!n_stats && !steered && !fallback);
     client(&a,&sta); assert(!is_mld && !n_setup);
     sta.mld=true; sta.mld_assoc_link_id=1;
     client(&b,&sta); assert(is_mld && n_client==2);

@@ -13,7 +13,9 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { build } from '../../package/zte/ferro-web/scripts/build.mjs';
+import { BESPOKE_SVG_KEYS, renderBespokeSvg } from '../../package/zte/ferro-web/src/lib/bespoke-svgs.js';
 import { fmtHwOffloadRatio, renderReceiptBadge } from '../../package/zte/ferro-web/src/lib/ui-kit.js';
+import { createRing, memoryShares, offloadPercent } from '../../package/zte/ferro-web/src/lib/ring.js';
 import { createStore } from '../../package/zte/ferro-web/src/lib/store.js';
 import {
   createApiClient,
@@ -146,6 +148,10 @@ test('zero-dependency build emits valid minified and gzip assets with roundtrip 
   const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'ferro-web-test-'));
   try {
     const manifest = build(tmpOut);
+    const meta = JSON.parse(fs.readFileSync(path.join(WEB_ROOT, 'package.json'), 'utf8'));
+    const index = fs.readFileSync(path.join(tmpOut, 'index.html'), 'utf8');
+    assert.ok(index.includes('FerroOS ' + meta.version) && index.includes('./main.js'), 'image staging expects a versioned cockpit index');
+    assert.ok(manifest.files.some(f => f.path === 'lib/ring.js' && f.first_screen));
     assert.ok(manifest.totals.first_screen_gzip_bytes > 0);
     assert.ok(manifest.totals.full_site_gzip_bytes > 0);
     assert.ok(manifest.totals.file_count >= 10, 'expected core shell, styles, lib, and view outputs');
@@ -329,7 +335,11 @@ test('M1 overview and M3 clients views render cleanly in live and replay modes',
 
     const ovNode = await renderOverviewView(ctx, 'overview');
     const ovText = dom.collectText(ovNode);
-    assert.ok(ovText.includes('0 (未命中硬解)'), 'overview must render honest hw=0 status');
+    assert.match(ovText, /硬件转发\s+0% 未命中/, 'overview must render honest hw=0 status');
+    const flow = dom.findAll(ovNode, n => n.className?.includes('gauge-npu'))[0];
+    await flow.click();
+    assert.ok(dom.collectText(store.getState().modal.content).includes('0 (未命中硬解)'));
+    store.closeModal();
     assert.ok(!ovText.includes('100%'), 'overview must never render fake 100% when hw=0');
 
     const clNode = await renderClientsView(ctx, 'list');
@@ -341,32 +351,74 @@ test('M1 overview and M3 clients views render cleanly in live and replay modes',
   }
 });
 
-test('overview and resources distinguish available, Linux-visible, reserved and installed RAM', async () => {
+test('rings separate missing data, zero, and actual hardware hits, and never invent installed memory', () => {
   const dom = installMiniDom();
   try {
-    const render = async (tab, overview) => renderOverviewView({
-      store: createStore({ overview }), api: { get: async () => overview },
-    }, tab);
+    const r = createRing('CPU'), other = createRing('CPU');
+    const find = (ring, tag) => dom.findAll(ring.el, n => n.tagName === tag)[0];
+    assert.notEqual(find(r, 'LINEARGRADIENT').attrs.id, find(other, 'LINEARGRADIENT').attrs.id);
+    for (const bad of [null, undefined, NaN, -1, Infinity, 101]) {
+      r.update(bad);
+      assert.equal(r.el.dataset.known, 'false');
+      assert.ok(!dom.collectText(r.el).includes('%'));
+    }
+    const arc = dom.findAll(r.el, n => n.attrs?.class === 'ring-arc')[0];
+    r.update(0);
+    assert.equal(arc.attrs.opacity, '0');
+    r.update(4);
+    assert.equal(arc.attrs['stroke-dasharray'], '4 100');
+    assert.match(dom.collectText(r.el), /4%/);
+    r.update(100);
+    assert.equal(arc.attrs['stroke-dasharray'], '100 100');
+    assert.equal(offloadPercent(0, 0), 0);
+    assert.equal(offloadPercent(5, 4), null);
+    assert.equal(offloadPercent(1, 0), null);
+    assert.equal(offloadPercent(0, 12), 0);
+    assert.equal(offloadPercent(24, 24), 100);
+    assert.deepEqual(memoryShares(389, 245, 512, 91).segments, [176, 245, 91]);
+    assert.equal(memoryShares(389, 390, 512, 91), null);
+    assert.equal(memoryShares(389, null, 512, 91), null);
+    assert.equal(memoryShares(389, 245, 512, 200).layout, false);
+    assert.equal(memoryShares(389, 245, 512, null).layout, false);
+  } finally { dom.restore(); }
+});
+
+test('overview and resources move full RAM accounting to details without losing visible, reserved or installed values', async () => {
+  const dom = installMiniDom();
+  try {
+    const read = async (tab, overview) => {
+      const store = createStore({ overview });
+      const view = await renderOverviewView({ store, api: { get: async () => overview } }, tab);
+      assert.equal(dom.findAll(view, n => n.attrs?.role === 'img' && n.className.includes('ring-gauge')).length, 3);
+      assert.doesNotMatch(dom.collectText(view), /Slab|CPU0|活跃 [0-9]+M|缓存 [0-9]+M|FullCone|自动回滚保护/);
+      const button = dom.findAll(view, n => n.className?.includes('gauge-memory'))[0];
+      assert.equal(dom.findAll(button, n => n.attrs?.class === 'ring-arc').length, 3);
+      await button.click();
+      assert.equal(store.getState().modal.open, true);
+      return { face: dom.collectText(button), hover: button.attrs.title, detail: dom.collectText(store.getState().modal.content) };
+    };
     for (const tab of ['overview', 'resources']) {
-      const memory = { total_kb: 398332, available_kb: 249856, physical_kb: 524288, hw_reserved_kb: 92736 };
-      const view = await render(tab, { memory });
-      const text = dom.collectText(view);
-      assert.match(text, /244 \/ 389 MB/);
-      assert.match(text, /硬件引擎独占 91 MB · 物理总计 512 MB/);
-      assert.ok(dom.findAll(view, n => n.attrs?.title?.includes('内核等固定占用约 32 MB')).length);
-      assert.doesNotMatch(text, /物理内存|硬件引擎独占 123 MB/);
-      const live = await render(tab, {
+      const memory = { total_kb: 398332, available_kb: 249856, physical_kb: 524288, hw_reserved_kb: 92736,
+        hw_pools_kb: { woe_ddr: 32768, tcf: 18432 }, active_kb: 63488, slab_kb: 16384 };
+      const first = await read(tab, { memory });
+      assert.match(first.face, tab === 'resources' ? /48% 已用 177M 可用 244M 独占 91M/ : /48% 可用 244M · 独占 91M/);
+      assert.match(first.detail, /244 \/ 389 MB/);
+      assert.match(first.detail, /硬件引擎独占 91 MB · 物理总计 512 MB/);
+      assert.match(first.detail, /活跃 62 MB.*Slab 16 MB.*WOE DDR 32 MB.*TCF 18 MB/);
+      assert.match(first.hover, /内核等固定占用约 32 MB/);
+      assert.doesNotMatch(first.detail, /硬件引擎独占 123 MB/);
+      const live = await read(tab, {
         memory, home: { memory: { total_kb: 204800, avail_kb: 0, physical_kb: 262144, hw_reserved_kb: 32768 } },
       });
-      assert.match(dom.collectText(live), /0 \/ 200 MB/);
-      assert.match(dom.collectText(live), /硬件引擎独占 32 MB · 物理总计 256 MB/);
-      const legacy = await render(tab, { memory: { total_kb: 405504, available_kb: 270336 } });
-      assert.match(dom.collectText(legacy), /264 \/ 396 MB/);
-      assert.doesNotMatch(dom.collectText(legacy), /硬件引擎独占|物理总计|NaN/);
+      assert.match(live.face, tab === 'resources' ? /0% 已用 224M 可用 0M 独占 32M/ : /0% 可用 0M · 独占 32M/);
+      assert.match(live.detail, /0 \/ 200 MB/);
+      assert.match(live.detail, /硬件引擎独占 32 MB · 物理总计 256 MB/);
+      assert.doesNotMatch(live.detail, /WOE DDR|TCF/);
+      const legacy = await read(tab, { memory: { total_kb: 405504, available_kb: 270336 } });
+      assert.match(legacy.detail, /264 \/ 396 MB/);
+      assert.doesNotMatch(legacy.detail, /硬件引擎独占|物理总计|NaN/);
     }
-  } finally {
-    dom.restore();
-  }
+  } finally { dom.restore(); }
 });
 
 test('clients: offline bridge-only lease is neutral and never matches the wired tab', async () => {
@@ -2276,7 +2328,7 @@ test('global proxy and app-store preserve & expose saved Mihomo config/subscript
     assert.ok(offline(drawer.content));
     assert.ok(dText.includes('历史配置已安全保留'), `drawer must explain preserved config: ${dText}`);
     assert.ok(dText.includes('一键恢复内核'), `drawer must offer recovery button: ${dText}`);
-    const textarea = dom.findAll(drawer.content, (n) => n.tagName === 'TEXTAREA')[0];
+    const textarea = dom.findAll(drawer.content, (n) => n.tagName === 'TEXTAREA' && n.className.includes('sec-cfg-area'))[0];
     assert.ok(textarea && textarea.value.includes('mixed-port: 7890'), 'drawer textarea must contain preserved YAML');
     store.closeDrawer();
 
@@ -3386,7 +3438,7 @@ test('P2-1 & P2-3: non-LAN save during chained tx skips blank-IP redirect modal,
 // FerroOS 6.0 Frontend Regression Tests
 // ============================================================================
 
-test('FerroOS 6.0 overview: flowtable_hw_pct 24/24 -> 100% + 活跃连接 104, hw=0 keeps 0 (未命中硬解), Triple Engine strip, Health Radar modal & 6.0 shield footer', async () => {
+test('overview: 24/24 versus 0 hits, single forwarding gauge, engine status and health-to-ledger navigation', async () => {
   const dom = installMiniDom();
   try {
     const navTargets = [];
@@ -3437,32 +3489,32 @@ test('FerroOS 6.0 overview: flowtable_hw_pct 24/24 -> 100% + 活跃连接 104, h
 
     const v1 = await renderOverviewView(mkCtx(fullOv), 'overview');
     const txt1 = dom.collectText(v1);
-    assert.ok(txt1.includes('转发硬解 100% (24/24)'), `expected 24/24 100% flowtable offload: ${txt1}`);
-    assert.ok(txt1.includes('活跃连接 104'), `expected 活跃连接 104: ${txt1}`);
-
-    const engStrip = dom.findAll(v1, (n) => n.className === 'hw-engine-strip')[0];
-    assert.ok(engStrip, 'expected .hw-engine-strip');
-    const engTxt = dom.collectText(engStrip);
-    assert.ok(engTxt.includes('NPU 转发') && engTxt.includes('WOE Wi-Fi 7') && engTxt.includes('BTTL SEC'), `expected triple engines: ${engTxt}`);
-    assert.ok(engTxt.includes('4 STA · 0 错') && engTxt.includes('硬件加密加速'), `expected WOE & SEC telemetry: ${engTxt}`);
-
-    const shieldFoot = dom.findAll(v1, (n) => n.className === 'ferro6-shield')[0];
-    assert.ok(shieldFoot, 'expected .ferro6-shield footer');
-    const shieldTxt = dom.collectText(shieldFoot);
-    assert.ok(shieldTxt.includes('FerroOS 6.0.0') && shieldTxt.includes('配置变更自动回滚保护'), `expected clean 6.0 shield copy: ${shieldTxt}`);
-    assert.equal(shieldTxt.includes('8 域事务护盾') || shieldTxt.includes('Schema v14'), false, `must not leak internal jargon: ${shieldTxt}`);
-
-    const ledgerLink = dom.findAll(shieldFoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('配置记录'))[0];
-    await ledgerLink.click();
-    assert.equal(navTargets[navTargets.length - 1], 'system/ledger');
-
-    const auditBtn = dom.findAll(shieldFoot, (n) => n.tagName === 'BUTTON' && dom.collectText(n).includes('全链路体检'))[0];
-    await auditBtn.click();
-    assert.equal(store.getState().modal.open, true);
-    assert.equal(store.getState().modal.title, 'FerroOS 6.1.0 全链路健康体检');
-    const modalTxt = dom.collectText(store.getState().modal.content);
-    assert.ok(modalTxt.includes('NPU 转发硬解') && modalTxt.includes('WOE Wi-Fi 7') && modalTxt.includes('BTTL SEC'), `expected health radar items: ${modalTxt}`);
+    const gauges = dom.findAll(v1, n => n.className?.includes('gauge-npu'));
+    assert.equal(gauges.length, 1);
+    assert.match(dom.collectText(gauges[0]), /硬件转发\s+100%.*ZCAM 24 \/ 5120/);
+    assert.doesNotMatch(txt1, /FullCone|硬件流 24|活跃连接 104|NPU 转发|自动回滚保护|8 域事务护盾|Schema v14/);
+    await gauges[0].click();
+    const forwarding = dom.collectText(store.getState().modal.content);
+    assert.match(forwarding, /转发硬解 100% \(24\/24\)/);
+    assert.match(forwarding, /活跃连接 104/);
+    assert.match(forwarding, /FullCone/);
     store.closeModal();
+    const chips = dom.findAll(v1, n => n.className === 'engine-chip');
+    assert.equal(chips.length, 2);
+    assert.match(dom.collectText(chips[0]), /WOE Wi-Fi 7 4 台 · 0 错/);
+    assert.match(dom.collectText(chips[1]), /BTTL SEC 硬解在线 · 0 错/);
+    assert.equal(dom.findAll(v1, n => n.className === 'ferro6-shield').length, 0);
+    const audit = dom.findAll(v1, n => n.attrs?.['aria-label'] === '全链路体检');
+    assert.equal(audit.length, 1);
+    await audit[0].click();
+    assert.equal(store.getState().modal.open, true);
+    assert.equal(store.getState().modal.title, '全链路健康体检');
+    const modalTxt = dom.collectText(store.getState().modal.content);
+    assert.ok(modalTxt.includes('NPU 转发硬解') && modalTxt.includes('WOE Wi-Fi 7') && modalTxt.includes('BTTL SEC'));
+    const ledgerLink = dom.findAll(store.getState().modal.footer, n => n.tagName === 'BUTTON' && dom.collectText(n).includes('配置记录'))[0];
+    await ledgerLink.click();
+    assert.equal(navTargets.at(-1), 'system/ledger');
+    assert.equal(store.getState().modal.open, false);
     v1._cleanup?.();
 
     // Anti-false-green 0/0 invariant
@@ -3475,7 +3527,10 @@ test('FerroOS 6.0 overview: flowtable_hw_pct 24/24 -> 100% + 活跃连接 104, h
     };
     const v0 = await renderOverviewView(mkCtx(zeroOv), 'overview');
     const txt0 = dom.collectText(v0);
-    assert.ok(txt0.includes('0 (未命中硬解)'), `0/0 must preserve honest hw=0 label: ${txt0}`);
+    assert.match(txt0, /硬件转发\s+0% 未命中/);
+    const emptyGauge = dom.findAll(v0, n => n.className?.includes('gauge-npu'))[0];
+    assert.match(emptyGauge.attrs.title, /0 \(未命中硬解\)/);
+    assert.equal(dom.findAll(emptyGauge, n => n.attrs?.class === 'ring-arc')[0].attrs.opacity, '0');
     assert.equal(txt0.includes('转发硬解 100%'), false, '0/0 must never render fake 100%');
     v0._cleanup?.();
   } finally {
@@ -4493,19 +4548,26 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
     assert.equal(dom.findAll(ovView, (n) => n.className === 'ports-strip-1x8').length, 1, 'expected 1x8 ports backplane');
     assert.equal(dom.findAll(ovView, (n) => n.className === 'port-diag-strip').length, 0, 'must remove persistent .port-diag-strip');
     assert.equal(dom.findAll(ovView, (n) => n.className === 'health-inline-strip').length, 1, 'expected inline health strip');
-    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-apps-tile-grid')).length, 1, 'expected horizontal apps tile grid');
-    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-app-meter')).length, 0, 'apps tiles must not render progress bars');
+    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-apps-activity-list')).length, 1, 'expected compact activity apps list');
+    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-app-meter-bar')).length, 1, 'expected slim progress bar on active app row');
     const bento = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-bento'))[0];
-    assert.equal(bento.children.length, 5, 'expected 5 overview cards');
+    assert.equal(bento.children.length, 6, 'expected 6 overview cards in balanced 4-row shadcn bento');
     assert.deepEqual(
       bento.children.map((c) => dom.collectText(dom.findAll(c, (n) => n.tagName === 'H3')[0])),
-      ['全链路光路与网络拓扑', '活跃应用', '网络总览', '系统与硬件加速', '物理端口'],
-      'overview cards must follow the current top-to-bottom order'
+      ['光路拓扑', '系统与硬件加速', '实时流量', '物理端口', '在线终端', '活跃应用'],
+      'overview cards must follow the 4-row shadcnblocks bento order'
     );
-    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-clients-table')).length, 0);
+    assert.equal(dom.findAll(ovView, (n) => String(n.className || '').includes('ov-clients-table')).length, 1, 'expected restored compact online clients table');
     const summary = dom.findAll(ovView, (n) => String(n.className || '').includes('ov-client-summary'));
     assert.equal(summary.length, 1);
     assert.match(dom.collectText(summary[0]), /在线 2 台/);
+    const portStrip = dom.findAll(ovView, n => n.className === 'ports-strip-1x8')[0];
+    assert.equal(portStrip.children.length, 8);
+    assert.ok(!dom.collectText(portStrip).includes('USB'));
+    const usb = dom.findAll(ovView, n => n.tagName === 'BUTTON' && dom.collectText(n) === 'USB 3.0')[0];
+    await usb.click();
+    assert.match(ovStore.getState().modal.title, /USB 3.0/);
+    ovStore.closeModal();
     const firstPortBtn = dom.findAll(ovView, (n) => n.tagName === 'BUTTON' && String(n.className || '').includes('port-tile'))[0];
     await firstPortBtn.click();
     assert.equal(ovStore.getState().modal.open, true, 'clicking a physical port must open port detail modal directly');
@@ -4575,6 +4637,386 @@ test('FerroOS 6.0.2 Apple 27 Liquid Glass Mandates: 1x8 ports strip, open App St
     assert.equal(sysTxt.includes('一键满速优化'), false, 'must remove 一键满速优化');
     assert.ok(sysTxt.includes('局域网内网 NTP 授时服务') && sysTxt.includes('日志缓冲区与远程 Syslog 转发'));
     sysView._cleanup?.();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('NPU: live counters, transaction edges, replay, dependencies, rollback and write errors', async () => {
+  const dom = installMiniDom();
+  try {
+    for (const mode of ['live', 'replay', 'missing', 'blocked', 'tunnels', 'disable', 'failed', 'idle']) {
+      const store = createStore({ viewMode: mode === 'replay' ? 'replay' : 'live' });
+      const posts = [], notices = [];
+      store.toast = m => notices.push(m);
+      const stats = { configuration_available: true, flow_offloading: !['blocked', 'disable'].includes(mode),
+        flow_offloading_tunnels: mode !== 'tunnels', flow_offloading_xfrm: mode === 'disable',
+        flow_op_available: mode === 'idle' ? null : true, zcam_ready: true, zcam_used: 24, zcam_capacity: 5120,
+        bttl_active: true, bttl_hw_packets: 1234, bttl_hw_errors: 2,
+        flowtable_present: true, flowtable_hw: mode === 'idle' ? 0 : 24, flowtable_total: mode === 'idle' ? 0 : 24 };
+      let reads = 0;
+      const api = {
+        get: async url => {
+          if (url !== '/api/traffic/npu') return { profile: 'smart', enabled: true };
+          reads++;
+          if (mode === 'missing') throw new Error('no endpoint');
+          return stats;
+        },
+        post: async (url, body) => {
+          posts.push({ url, body });
+          if (mode === 'failed') throw new Error('reload failed');
+          const tx = { id: 'local', phase: 'pending', pending: true, remaining_secs: 90 };
+          store.setState({ txStatus: { tx } });
+          return { saved: true, ...body, tx };
+        },
+      };
+      const node = await renderTrafficView({ store, api }, 'qos');
+      const control = dom.findAll(node, n => n.attrs?.['aria-label'] === 'NPU 隧道加速')[0];
+      assert.ok(control, mode);
+      assert.equal(reads, mode === 'replay' ? 0 : 1);
+      const unavailable = ['replay', 'missing', 'blocked', 'tunnels'].includes(mode);
+      assert.equal(control.disabled, unavailable);
+      assert.equal(control.checked, mode === 'disable');
+      const view = dom.collectText(node);
+      if (mode === 'idle') {
+        assert.match(view, /FLOW_OP 待确认/);
+        assert.match(view, /等待转发样本/);
+        assert.doesNotMatch(view, /100%/);
+      } else if (!unavailable) {
+        assert.match(view, /FLOW_OP 可用.*100%.*24 \/ 5120.*1,234 包.*2 错/);
+      }
+      const wanted = mode !== 'disable';
+      control.checked = wanted;
+      await control.dispatch('change');
+      if (unavailable) {
+        assert.deepEqual(posts, []);
+        assert.equal(control.checked, false);
+      } else {
+        assert.deepEqual(posts, [{ url: '/api/traffic/npu', body: { flow_offloading_xfrm: wanted } }]);
+        if (mode === 'failed') {
+          assert.equal(control.checked, false);
+          assert.equal(control.disabled, false);
+          assert.match(notices.at(-1), /reload failed/);
+        } else {
+          assert.equal(control.checked, wanted);
+          assert.equal(control.disabled, true);
+          await control.dispatch('change');
+          assert.equal(posts.length, 1);
+          store.setState({ txStatus: { phase: 'rolled_back', rolled_back: true } });
+          await new Promise(resolve => setImmediate(resolve));
+          assert.equal(control.checked, !wanted);
+          assert.equal(reads, 2);
+        }
+      }
+      node._cleanup?.();
+      store.setState({ txStatus: { pending: true, tx_id: 'local' } });
+      store.setState({ txStatus: null });
+      assert.ok(reads <= 2, 'leaving page must unsubscribe from confirmations');
+    }
+  } finally { dom.restore(); }
+});
+
+test('TPROXY drawer: saved dual-stack CIDRs, opt-in, precise save and strict input/replay guards', async () => {
+  const dom = installMiniDom();
+  try {
+    for (const mode of ['active', 'mixed', 'replay', 'unsupported']) {
+      const store = createStore({ viewMode: mode === 'replay' ? 'replay' : 'live' });
+      const posts = [], notices = [];
+      store.toast = m => notices.push(m);
+      const d = { id: 'mihomo', installed: true, running: true, has_saved_config: true, config_content: 'mode: rule',
+        mode: 'tproxy', tproxy_port: 7893, webui_port: 9090, enabled: true,
+        ...(mode === 'unsupported' ? {} : { direct_offload: mode === 'mixed', direct_cidrs_v4: ['10.1.0.0/16'], direct_cidrs_v6: ['fd00::/8'] }) };
+      const ctx = { store, viewState: {}, api: {
+        get: async url => url.endsWith('app=all') ? { apps: [d] } : url.endsWith('app=mihomo') ? d : {},
+        post: async (url, body) => {
+          posts.push({ url, body });
+          return { ok: true, running: true, ...(body.restart ? { tx: { id: 'local', phase: 'pending', remaining_secs: 90 } } : {}) };
+        },
+      } };
+      const find = (root, label) => dom.findAll(root, n => n.attrs?.['aria-label'] === label)[0];
+      const button = (root, label) => dom.findAll(root, n => n.tagName === 'BUTTON' && dom.collectText(n).trim() === label)[0];
+      const host = await renderGlobalProxyView(ctx);
+      await button(host, '配置与启停').click();
+      const drawer = store.getState().drawer.content;
+      const control = find(drawer, 'TPROXY 直连硬件旁路');
+      const v4 = find(drawer, 'IPv4 直连网段'), v6 = find(drawer, 'IPv6 直连网段');
+      assert.equal(control.disabled, ['replay', 'unsupported'].includes(mode));
+      assert.equal(control.checked, mode === 'mixed');
+      if (mode === 'unsupported') {
+        await button(drawer, '保存配置').click();
+        assert.equal(Object.hasOwn(posts[0].body, 'direct_offload'), false);
+        continue;
+      }
+      assert.equal(v4.value, '10.1.0.0/16');
+      assert.equal(v6.value, 'fd00::/8');
+      if (mode === 'replay') {
+        await button(drawer, '保存配置').click();
+        assert.equal(posts.length, 0);
+        continue;
+      }
+      if (mode === 'mixed') {
+        await button(drawer, 'Mixed 本地端口').click();
+        assert.ok(dom.findAll(drawer, n => n.className === 'direct-bypass')[0].hidden);
+        await button(drawer, '保存配置').click();
+        assert.equal(posts[0].body.direct_offload, false);
+        assert.equal(Object.hasOwn(posts[0].body, 'direct_cidrs_v4'), false);
+        continue;
+      }
+      await button(drawer, '国内直连').click();
+      assert.equal(control.checked, true);
+      const save = button(drawer, '保存并应用');
+      for (const [field, value] of [[v4, '0.0.0.0/0'], [v4, '10.0.0.0/33'], [v4, 'fd00::/8'],
+        [v4, '10.0.0.0/8\n'.repeat(4097)], [v6, '::/0'], [v6, 'fd00::::/8'], [v6, '10.0.0.0/8'], [v6, 'fd00::/129']]) {
+        const old = field.value;
+        field.value = value;
+        await save.click();
+        assert.equal(posts.length, 0);
+        assert.match(notices.at(-1), /IPv[46]/);
+        field.value = old;
+      }
+      v4.value = ' 10.1.0.0/16\n\n10.2.0.0/16\n10.1.0.0/16';
+      v6.value = 'fd00::/8\nfd00:1::/48';
+      await save.click();
+      assert.equal(posts.length, 1);
+      assert.equal(posts[0].url, '/api/system/app-config');
+      const body = posts[0].body;
+      assert.deepEqual([body.app, body.action, body.mode, body.direct_offload, body.restart], ['mihomo', 'save', 'tproxy', true, true]);
+      assert.deepEqual(body.direct_cidrs_v4, ['10.1.0.0/16', '10.2.0.0/16']);
+      assert.deepEqual(body.direct_cidrs_v6, ['fd00::/8', 'fd00:1::/48']);
+      assert.equal(body.config_content, 'mode: rule');
+      assert.equal(store.getState().drawer.open, false, 'pending edits must expose global confirmation');
+    }
+  } finally { dom.restore(); }
+});
+
+test('DNS fast cache edits are bounded, preserve managed upstream and never bypass replay/override checks', async () => {
+  const dom = installMiniDom();
+  try {
+    const create = async (settings, replay = false) => {
+      const store = createStore({ viewMode: replay ? 'replay' : 'live' });
+      const posts = [], messages = [];
+      store.toast = m => messages.push(m);
+      const data = { optimistic_cache: false, stale_window_sec: 60, rebind_protection: true, servers: [], ...settings };
+      const root = await renderServicesView({ store, api: {
+        get: async () => data,
+        post: async (url, body) => { posts.push({ url, body }); Object.assign(data, body); return { saved: true }; },
+      } }, 'dns');
+      const get = pred => dom.findAll(root, pred)[0];
+      const control = () => get(n => n.attrs?.['aria-label'] === 'DNS 极速缓存');
+      const form = get(n => n.tagName === 'FORM');
+      const size = get(n => n.attrs?.type === 'number');
+      const toggle = async () => { control().checked = !control().checked; await control().dispatch('change'); };
+      return { root, control, toggle, size, submit: () => form.dispatch('submit'), posts, messages };
+    };
+    const managed = await create({ cachesize: '4096', noresolv: true, servers: ['127.0.0.1#1053'], managed_by: 'ipsec-gw' });
+    assert.equal(managed.control().checked, false);
+    await managed.toggle();
+    assert.equal(managed.root._sseBusy(), true);
+    await managed.submit();
+    assert.deepEqual(managed.posts, [{ url: '/api/services/dns', body: { action: 'update_dns', optimistic_cache: true } }]);
+    assert.equal(managed.control().checked, true);
+    const off = await create({ cachesize: '2048', optimistic_cache: true });
+    await off.toggle();
+    await off.submit();
+    assert.deepEqual(off.posts[0].body, { action: 'update_dns', optimistic_cache: false });
+    const zero = await create({ cachesize: '0' });
+    await zero.toggle();
+    assert.equal(zero.size.value, '2000');
+    await zero.toggle();
+    assert.equal(zero.size.value, '0');
+    await zero.toggle();
+    for (const invalid of ['0', '-1', '1.5', '', '0x10', '50001', '12\nno-resolv']) {
+      zero.size.value = invalid;
+      await zero.submit();
+      assert.equal(zero.posts.length, 0, invalid);
+    }
+    zero.size.value = '2000';
+    await zero.submit();
+    assert.deepEqual(zero.posts[0].body, { action: 'update_dns', optimistic_cache: true, cachesize: '2000' });
+    const dnssec = await create({ dnssec: true, cachesize: '300' });
+    dnssec.size.value = '149';
+    await dnssec.submit();
+    assert.match(dnssec.messages.at(-1), /DNSSEC/);
+    assert.equal(dnssec.posts.length, 0);
+    const protectedDns = await create({ managed_by: 'ipsec-gw', servers: ['127.0.0.1'] });
+    const resolver = dom.findAll(protectedDns.root, n => n.tagName === 'LABEL' && dom.collectText(n).includes('停用运营商'))[0];
+    dom.findAll(resolver, n => n.tagName === 'INPUT')[0].checked = true;
+    await protectedDns.submit();
+    assert.equal(protectedDns.posts.length, 0);
+    assert.match(protectedDns.messages.at(-1), /确认覆盖/);
+    const legacy = await create({ optimistic_cache: undefined, stale_window_sec: undefined });
+    assert.equal(legacy.control().disabled, true);
+    const replay = await create({ cachesize: '4096' }, true);
+    assert.equal(replay.control().disabled, true);
+    await replay.toggle();
+    await replay.submit();
+    assert.equal(replay.posts.length, 0);
+  } finally { dom.restore(); }
+});
+
+test('FerroOS 6.1.1 Shadcn Alert Popup: tunnel/proxy failure popup, retry, route nav, session dedup, and recovery toast', async () => {
+  const dom = installMiniDom();
+  const prevWin = globalThis.window;
+  const winEt = new EventTarget();
+  globalThis.window = {
+    innerWidth: 1440,
+    addEventListener: winEt.addEventListener.bind(winEt),
+    removeEventListener: winEt.removeEventListener.bind(winEt),
+    dispatchEvent: winEt.dispatchEvent.bind(winEt),
+  };
+  try {
+    const navs = [];
+    const posts = [];
+    const alerts1 = [{
+      id: 'ipsec-blackhole-1798310000',
+      source: 'ipsec_gw',
+      severity: 'error',
+      state: 'degraded_bypass',
+      title: 'VPS IPsec 隧道无响应（已自动旁路直连）',
+      message: '检测到隧道持续发出无回包，已自动切回宽带直连保障正常上网；请检查对端 VPS 或启用 UDP 4500 封装。',
+      action_label: '检查 IPsec 设置',
+      action_route: '#security/ipsec-gw',
+      can_retry: true,
+      since_ts: 1798310000,
+      tunnel_encap: 'esp',
+      in_packets: 0,
+      out_packets: 2584,
+    }];
+    const store = createStore({
+      auth: { checked: true, authenticated: true, username: 'admin', csrfToken: 'tok', error: '' },
+      overview: { board_id: 'g100s-17n3', home: {}, network_alerts: alerts1 },
+      networkAlerts: alerts1,
+    });
+    store.bindHooks({
+      navigate: (t) => navs.push(t),
+      refreshOverview: async () => store.getState().overview,
+      refreshTxStatus: async () => ({ pending: false }),
+    });
+    const api = {
+      isReplayMode: () => false,
+      get: async () => ({}),
+      post: async (url, body) => { posts.push({ url, body }); return { ok: true }; },
+      authStatus: async () => ({ password_empty: false }),
+    };
+    const root = document.createElement('div');
+    const shell = mountAppShell({ rootEl: root, store, api });
+    await new Promise((r) => setImmediate(r));
+
+    const cards = dom.findAll(root, (n) => String(n.className || '').includes('net-alert-card'));
+    assert.equal(cards.length, 1, 'must display active error alert popup');
+    const txt = dom.collectText(cards[0]);
+    assert.match(txt, /VPS IPsec 隧道无响应/);
+    assert.match(txt, /已自动旁路直连/);
+    assert.match(txt, /原生 ESP \(50\)/);
+    assert.match(txt, /发 2,584 \/ 收 0 包/);
+
+    // Retry button triggers IPsec restart
+    const retryBtn = dom.findAll(cards[0], (n) => String(n.className || '').includes('net-alert-retry'))[0];
+    await retryBtn.click();
+    assert.deepEqual(posts[0], { url: '/api/security/ipsec-gw', body: { action: 'restart' } });
+
+    // Inspect button navigates to security/ipsec-gw
+    const inspectBtn = dom.findAll(cards[0], (n) => String(n.className || '').includes('net-alert-inspect'))[0];
+    await inspectBtn.click();
+    assert.equal(navs.at(-1), 'security/ipsec-gw');
+
+    // Dismissing deduplicates the same alert id and exposes topbar reopen pill
+    const closeBtn = dom.findAll(cards[0], (n) => String(n.className || '').includes('net-alert-close'))[0];
+    await closeBtn.click();
+    assert.equal(dom.findAll(root, (n) => String(n.className || '').includes('net-alert-card')).length, 0);
+    assert.equal(dom.findAll(root, (n) => String(n.className || '').includes('net-alert-reopen-pill')).length, 1);
+
+    // Re-emitting same alert id must not spam popup again
+    store.setNetworkAlerts([{ ...alerts1[0], out_packets: 2600 }]);
+    assert.equal(dom.findAll(root, (n) => String(n.className || '').includes('net-alert-card')).length, 0);
+
+    // Resolved alert triggers one emerald recovery toast
+    store.setNetworkAlerts([{
+      id: 'ipsec-recovered-1798310120',
+      source: 'ipsec_gw',
+      severity: 'resolved',
+      state: 'recovered',
+      title: '隧道已恢复',
+      message: '隧道已恢复，已自动切回加密加速',
+    }]);
+    assert.ok(store.getState().toasts.some((t) => t.tone === 'ok' && t.message.includes('隧道已恢复')));
+
+    // Verify route alias #security/ipsec-gw resolves cleanly
+    assert.deepEqual(parseHash('#security/ipsec-gw'), { domain: 'security', subRoute: 'ipsec-gw', hash: '#security/ipsec-gw' });
+    shell.destroy();
+  } finally {
+    globalThis.window = prevWin;
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.1.1 IPsec Gateway: UDP 4500 encap switch defaults ON, live badges & failover callout', async () => {
+  const dom = installMiniDom();
+  try {
+    const posts = [];
+    const store = createStore();
+    const gwResp = {
+      installed: true,
+      enabled: true,
+      tunnel_up: true,
+      encap: true,
+      tunnel_encap_mode: 'esp',
+      sa_in_packets: 0,
+      sa_out_packets: 2584,
+      dataplane_blackhole: true,
+      failover_active: true,
+      failover_reason: '检测到原生 ESP 协议 50 黑洞，已自动切换直连',
+      network_alerts: [{
+        id: 'ipsec-bh-1',
+        source: 'ipsec_gw',
+        severity: 'error',
+        state: 'degraded_bypass',
+        title: 'IPsec 黑洞',
+        message: '已自动旁路直连',
+      }],
+    };
+    const ctx = {
+      store,
+      viewState: {},
+      api: {
+        isReplayMode: () => false,
+        get: async (url) => (url.includes('ipsec-gw') ? gwResp : { apps: [] }),
+        post: async (url, body) => { posts.push({ url, body }); Object.assign(gwResp, body); return { ok: true }; },
+      },
+    };
+    const host = await renderGlobalProxyView(ctx, 'ipsec');
+    const txt = dom.collectText(host);
+    assert.ok(txt.includes('TUNNEL (ESP)'), 'must display live ESP encap badge');
+    assert.ok(txt.includes('收 0 / 发 2,584 包'), 'must display SA packet counters');
+    assert.equal(dom.findAll(host, (n) => String(n.className || '').includes('ipsec-failover-callout')).length, 1, 'must display blackhole failover callout');
+    assert.equal(store.getState().networkAlerts.length, 1, 'must sync network_alerts into store');
+
+    const encapSw = dom.findAll(host, (n) => n.attrs?.['aria-label'] === 'UDP 4500 封装 (encap)')[0];
+    assert.ok(encapSw, 'expected UDP 4500 encap switch');
+    assert.equal(encapSw.checked, true, 'encap switch must default ON');
+    encapSw.checked = false;
+    await encapSw.dispatch('change');
+    assert.deepEqual(posts[0], { url: '/api/security/ipsec-gw', body: { action: 'save', encap: false } });
+  } finally {
+    dom.restore();
+  }
+});
+
+test('FerroOS 6.1.1 Bespoke 16-piece SVG pack: pure SVG DOM & unique ferroos-mark gradient IDs', () => {
+  const dom = installMiniDom();
+  try {
+    assert.equal(BESPOKE_SVG_KEYS.length, 16);
+    for (const key of BESPOKE_SVG_KEYS) {
+      const svg = renderBespokeSvg(key, { width: 24 });
+      assert.equal(svg.tagName, 'SVG', `${key} must return an SVG element`);
+      assert.ok(svg.attrs?.viewBox, `${key} must carry a viewBox`);
+      assert.equal(svg.attrs?.['aria-hidden'], 'true');
+    }
+    const m1 = renderBespokeSvg('ferroos-mark', { width: 28, badge: true });
+    const m2 = renderBespokeSvg('ferroos-mark', { width: 32, badge: true });
+    const g1 = dom.findAll(m1, (n) => n.tagName === 'LINEARGRADIENT')[0]?.attrs?.id;
+    const g2 = dom.findAll(m2, (n) => n.tagName === 'LINEARGRADIENT')[0]?.attrs?.id;
+    assert.ok(g1 && g2 && g1 !== g2, `expected unique gradient IDs for repeated ferroos-mark (${g1} vs ${g2})`);
   } finally {
     dom.restore();
   }

@@ -10,7 +10,7 @@ back to software, as does a candidate set with no supported devices.
 
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -551,10 +551,14 @@
+@@ -530,10 +530,14 @@
  		if (!devices)
  			return null;
  

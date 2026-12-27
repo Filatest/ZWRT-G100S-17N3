@@ -60,7 +60,7 @@ def apply_fttr_series(root, verify_strict_from=744):
             )
             out = dry.stdout.decode(errors='replace')
             err = dry.stderr.decode(errors='replace')
-            if dry.returncode or 'offset' in out.lower() or 'fuzz' in out.lower():
+            if dry.returncode or re.search(r'offset|fuzz', out + err, re.I):
                 raise AssertionError(f'{patch.name} dry-run failed:\n{out}\n{err}')
             checked.append(patch.name)
         res = subprocess.run(
@@ -92,12 +92,50 @@ class FttrClientIsolateTests(unittest.TestCase):
 
     def test_patch_series_dry_run_zero_fuzz_zero_offset(self):
         self.assertEqual([name[:3] for name in self.checked],
-                         ['744', '745', '746', '748', '749', '750', '751', '757'])
-        for patch_file in (PATCH_744, PATCH_757):
+                         ['744', '745', '746', '748', '749', '750', '751', '757', '758', '759', '761',
+                          '765', '766', '767'])
+        self.assertIn(PATCH_744.name, self.checked)
+        self.assertIn(PATCH_757.name, self.checked)
+        for patch_file in (PATCHES / name for name in self.checked):
             for i, line in enumerate(patch_file.read_text().splitlines(), 1):
                 if line.startswith('+') and not line.startswith('+++'):
                     self.assertEqual(line, line.rstrip(' \t'),
                                      f'{patch_file.name} trailing whitespace: {i}')
+
+    def test_checksum_trust_is_limited_to_the_checked_mac(self):
+        handler = extract_func(self.main_c, 'static rx_handler_result_t zx279133_tun_dl_rx_handler(')
+        self.assertIn('zx279133_br_fdb_find_port_rcu(', handler)
+        self.assertIn('br_vlan_get_info_rcu(', handler)
+        self.assertNotIn('br_fdb_find_port(', handler)
+        self.assertNotIn('br_vlan_get_info(', handler)
+        self.assertIn('csum_valid && !wifi_vport && zx279133_idm_rx_mac_checked(', self.idm_c)
+        self.assertEqual(self.idm_c.count('zx279133_idm_rx_mac_checked(eth, word1)'), 2)
+        source = """#include <stdbool.h>
+#include <stdint.h>
+#include <assert.h>
+typedef uint32_t u32;
+struct zx279133_eth {
+    bool is_zx279132, multi_port_mode, zx201_tagging;
+    u32 primary_hw_port;
+};
+""" + extract_func(self.idm_c, 'static bool zx279133_idm_rx_mac_checked(') + """
+int main(void)
+{
+    struct zx279133_eth eth = { .multi_port_mode = true, .primary_hw_port = 3 };
+    for (u32 port = 0; port < 64; port++)
+        assert(zx279133_idm_rx_mac_checked(&eth, (port << 16) | 0x3ff) == (port == 3));
+    eth.zx201_tagging = true;
+    assert(!zx279133_idm_rx_mac_checked(&eth, 3U << 16));
+    eth.is_zx279132 = true;
+    eth.multi_port_mode = false;
+    assert(!zx279133_idm_rx_mac_checked(&eth, 3U << 16));
+    return 0;
+}
+"""
+        exe = self.root / 'mac-check'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Werror',
+                        '-x', 'c', '-', '-o', str(exe)], input=source, text=True, check=True)
+        subprocess.run([str(exe)], check=True, timeout=10)
 
     def test_uni56_fttr_hw_offload_invariants(self):
         # 1. SDT 0x34 maps 0x0702 to UNI56 (0x8038: valid=1, omci=0, same=0, port=56)
@@ -118,7 +156,13 @@ class FttrClientIsolateTests(unittest.TestCase):
         self.assertNotIn('desc->metadata[4]', rx_block)
         # 4. SDT 0x0c ZCAM response places gemport in r57[31:16] matching PC 11322 ST a=230
         zcam = extract_func(self.native, 'static int zx279133_fttr_zcam_program_one(')
-        self.assertIn('r57 = ((u32)gemport) << 16;', zcam)
+        # The 16-byte SDT row is serialized directly, not via a u32 r57.
+        self.assertRegex(self.native, r'#define ZX279133_FTTR_ZCAM_WORDS\s+4U\b')
+        self.assertIn('bytes[0] = (u8)((ZX279133_ZX201_FTTR_UNI_PORT & 0x3fU) << 2);', zcam)
+        self.assertIn('put_unaligned_le16(gemport & 0x0fffU, &bytes[1]);', zcam)
+        self.assertIn('put_unaligned_le32(r56, &bytes[3]);', zcam)
+        self.assertIn('header = bytes + ZX279133_FTTR_ZCAM_WORDS * sizeof(u32) - 1U;', zcam)
+        self.assertIn('0x040001cc000001c9ULL', self.np_c)
         self.assertNotIn('r57 = (u32)gemport;', zcam)
 
     def test_sysfs_and_hotpath_invariants(self):
@@ -155,7 +199,10 @@ class FttrClientIsolateTests(unittest.TestCase):
             'static ssize_t fttr_gem_list_store(', 'static ssize_t fttr_client_isolate_store(',
             'static ssize_t fttr_isolate_stats_show(', 'static netdev_tx_t zx279133_companion_fttr_xmit(',
         ]
-        source = extract_struct(self.native, 'struct zx279133_fttr_fdb_entry {')
+        retry = re.search(r'^#define ZX279133_FTTR_ZCAM_RETRY\s+\(10 \* HZ\)$', self.native, re.M)
+        self.assertIsNotNone(retry)
+        source = retry[0] + '\n'
+        source += extract_struct(self.native, 'struct zx279133_fttr_fdb_entry {')
         source += extract_struct(self.hdr, 'struct zx279133_fttr_gems {')
         source += ''.join(extract_func(self.native, fn) for fn in funcs)
         source += extract_func(self.hdr, 'static inline bool zx279133_fttr_rx_check(')

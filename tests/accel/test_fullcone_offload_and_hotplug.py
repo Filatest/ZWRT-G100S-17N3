@@ -61,7 +61,8 @@ class FullconeOffloadAndHotplugTests(unittest.TestCase):
         # Ensure BCM-NAT helper name stays aligned with 982
         self.assertIn('"BCM-NAT"', PATCH_982.read_text())
         self.assertIn('strcmp(helper->name, "BCM-NAT") != 0', patch_text)
-        self.assertIn('strcmp(exp_helper->name, "BCM-NAT") == 0', patch_text)
+        self.assertIn('strcmp(exp_helper->name, "BCM-NAT") == 0', patch_text,
+                      "The sibling expectation must belong to BCM-NAT, not just the owning flow")
         self.assertIn("!nft_flow_offload_helper_allowed(ct)", patch_text)
         self.assertIn("nf_flow_table_extend_bcm_nat_expect(flow->ct);", patch_text)
 
@@ -269,14 +270,38 @@ int main(void)
     /* 4. BCM-NAT IPv4 UDP with live permanent own expectation -> ALLOWED */
     assert(nft_flow_offload_helper_allowed(&ct));
 
+    /* An owned entry must match the mapping, not just the helper count. */
+    exp_live.tuple.dst.u.udp.port++;
+    assert(!nft_flow_offload_helper_allowed(&ct));
+    exp_live.tuple.dst.u.udp.port--;
+    exp_live.saved_addr.ip++;
+    assert(!nft_flow_offload_helper_allowed(&ct));
+    exp_live.saved_addr.ip--;
+    exp_live.flags = 0;
+    assert(!nft_flow_offload_helper_allowed(&ct));
+    exp_live.flags = NF_CT_EXPECT_PERMANENT;
+    exp_live.helper = &h_ftp;
+    assert(!nft_flow_offload_helper_allowed(&ct));
+    exp_live.helper = &h_bcm;
+    ct.status &= ~(1UL << IPS_CONFIRMED_BIT);
+    assert(!nft_flow_offload_helper_allowed(&ct));
+    ct.status |= 1UL << IPS_CONFIRMED_BIT;
+    assert(nft_flow_offload_helper_allowed(&ct));
+
     /* 5. BCM-NAT IPv4 UDP before expectation is installed -> REJECTED */
     help.expecting[NF_CT_EXPECT_CLASS_DEFAULT] = 0;
     help.expectations.first = NULL;
     g_hash_exp = NULL;
+    /* Validate the mock lookup independently so a missing driver check
+     * fails the behavioural assertion, not -Werror=unused-function. */
+    assert(!__nf_ct_expect_find(nf_ct_net(&ct), nf_ct_zone(&ct), &exp_live.tuple));
+    assert(nf_inet_addr_cmp(&exp_live.saved_addr,
+                            &ct.tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u3));
     assert(!nft_flow_offload_helper_allowed(&ct));
 
     /* 6. Sibling flow (expecting[0]==0) with matching live wildcard BCM-NAT exp in hash -> ALLOWED */
     g_hash_exp = &exp_live;
+    assert(__nf_ct_expect_find(nf_ct_net(&ct), nf_ct_zone(&ct), &exp_live.tuple) == &exp_live);
     assert(nft_flow_offload_helper_allowed(&ct));
 
     /* 7. Sibling mismatch (different LAN port, non-BCM-NAT helper, or non-wildcard mask) -> REJECTED */
@@ -289,6 +314,12 @@ int main(void)
     exp_live.mask.src.u3.ip = 0xffffffffU;
     assert(!nft_flow_offload_helper_allowed(&ct));
     exp_live.mask.src.u3.ip = 0;
+
+    exp_live.class = 1;
+    assert(!nft_flow_offload_helper_allowed(&ct));
+    exp_live.class = NF_CT_EXPECT_CLASS_DEFAULT;
+    exp_live.timeout = nfct_time_stamp;
+    assert(!nft_flow_offload_helper_allowed(&ct));
 
     /* 8. Own expectation already expired -> REJECTED */
     g_hash_exp = NULL;
@@ -332,7 +363,8 @@ int main(void)
                 [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, cwd=tmp, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_hotplug_matches_mlo_and_rejects_non_wifi(self):
         subprocess.run(["sh", "-n", str(HOTPLUG)], check=True)

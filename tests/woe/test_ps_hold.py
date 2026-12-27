@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise mac80211's real txq_hold.h; use --header FILE before packaging."""
+"""Exercise native mac80211 queues or an explicit legacy txq_hold.h."""
 import argparse
 import os
 from pathlib import Path
@@ -53,8 +53,21 @@ class PSHoldTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="txq-hold-")
         cls.addClassCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
-        (root / "txq_hold.h").write_text(read_header(), encoding="utf-8")
-        fixture = (HERE / "ps_hold.c").read_text(encoding="utf-8")
+        if os.environ.get("PS_HOLD_HEADER") or list(PATCHES.glob("383-*.patch")):
+            (root / "txq_hold.h").write_text(read_header(), encoding="utf-8")
+            fixture = (HERE / "ps_hold.c").read_text(encoding="utf-8")
+        else:
+            if __package__:
+                from .test_ps_aql import STUBS, patched_functions
+            else:
+                from test_ps_aql import STUBS, patched_functions
+            driver = (HERE.parents[1] / "package/kernel/mt76/woe/zte_woe.c").read_text()
+            if "depth = ieee80211_sta_ps_backlog(sta);" not in driver or "ieee80211_sta_ps_hold(" in driver:
+                raise AssertionError("Expected the native PS backlog path without a second FIFO")
+            helpers = "\n".join(patched_functions())
+            if re.search(r"\b(?:k\w*alloc|skb_dequeue|skb_queue_tail|schedule_work)\s*\(", helpers):
+                raise AssertionError("Native queue sampling must not retain, allocate or drain packets")
+            fixture = "\n".join([STUBS, helpers, (HERE / "ps_native.c").read_text()])
         cls.binaries = {}
         for shift, cma in [(12, True), (16, False)]:
             binary = root / f"hold-{shift}"

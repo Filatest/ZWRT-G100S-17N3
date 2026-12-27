@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.0 Client Manager — Compact Finder/UniFi Table, Explicit Band/MLO Pills, 540px Inspector & Policies
+// FerroOS 6.1.1 Client Manager — Compact Finder/UniFi Table, Explicit Band/MLO Pills, 540px Inspector & Policies
 
 import {
   h,
@@ -216,7 +216,7 @@ function renderClientSparkline(hist, c) {
   );
   return h('div', { class: 'cli-scope-card' },
     el('div', 'spread',
-      h('span', { class: 't-micro t-muted' }, `实时吞吐波形 (${n}/24)`),
+      h('span', { class: 't-micro t-muted' }, `实时吞吐 · ${n}/24`),
       h('div', { class: 'row mono t-micro cli-scope-legend' },
         h('span', { class: 'cli-rate-dn' }, `↓ ${fmtBitRate(lastRx)}`),
         h('span', { class: 'cli-rate-up' }, `↑ ${fmtBitRate(lastTx)}`),
@@ -859,7 +859,7 @@ function openClientDrawer(ctx, s, mac, initTab, onRef, onClose) {
         fld('设备备注昵称', el('div', 'row', nIn, sNick)),
         fld('DHCP 静态 IP 绑定', el('div', 'spread',
           el('span', 'mono', c.static_bound ? c.static_ip || '已固定' : c.static_bound === false ? '未固定' : '待确认'), bind)),
-        fld('所属终端分组（点击切换）', grpEl),
+        fld('所属终端分组', grpEl),
         el('div', 'stack soft-panel',
           el('strong', 't-sub', '链路与网络信息'),
           el('dl', 'kv-list', ...kvs.flatMap(([k, v, m]) => [el('dt', 0, k), el('dd', m ? 'mono' : 0, v)])))
@@ -1208,15 +1208,15 @@ export async function renderView(ctx, subRoute) {
   } else {
     let flt = 'all', sort = 'smart', kw = readClientQuery(ctx, subRoute);
     const fHost = el('div', 'cli-filter-strip'), tHost = el('div');
-    const scope = selEl([['all', '全部状态'], ['online', '仅在线'], ['offline', '仅离线'], ['blocked', '已拉黑']], 'all',
+    const scope = selEl([['all', '全部'], ['online', '在线'], ['offline', '离线'], ['blocked', '已拉黑']], 'all',
       { class: 'select cli-scope-select', 'aria-label': '筛选终端状态', onChange: () => paintTbl() });
     const summary = el('div', 'cli-selection mono');
     const reset = B('清空筛选', 'btn-sm btn-ghost', () => {
       scope.value = flt = 'all'; sIn.value = kw = ''; paint();
     });
-    const sIn = h('input', { class: 'input filter-input cli-search', type: 'search', 'aria-label': '搜索终端', placeholder: '搜索名称、分组、IP、MAC…', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
+    const sIn = h('input', { class: 'input filter-input cli-search', type: 'search', 'aria-label': '搜索终端', placeholder: '搜索终端', title: '按名称、分组、IP 或 MAC 搜索', value: kw, onInput: (ev) => { kw = ev.target.value; paintTbl(); } });
     sIn.value = kw;
-    const sortSel = selEl([['smart', '在线与速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { class: 'select cli-sort-sel', 'aria-label': '终端排序', onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
+    const sortSel = selEl([['smart', '按速率'], ['conns', '连接数'], ['name', '名称'], ['ip', 'IP'], ['signal', '信号']], sort, { class: 'select cli-sort-sel', 'aria-label': '终端排序', onChange: (ev) => { sort = ev.target.value; paintTbl(); } });
     createAutoRefresh({ root: wrap, ctx, event: 'clients.delta', onData: () => {}, intervalMs: 5000, onTick: reload, shouldPause: isArmed });
 
     // Zero manual refresh buttons (#1)
@@ -1290,17 +1290,17 @@ export async function renderView(ctx, subRoute) {
       const rate = key => live.length && live.every(c => c[key] != null && Number.isFinite(+c[key]) && +c[key] >= 0)
         ? fmtBitRate(live.reduce((sum, c) => sum + Number(c[key]), 0)) : '--';
       clearEl(summary);
-      summary.appendChild(el('span', '', `匹配 ${list.length} / ${s.clients.length} · 在线 ${live.length}`));
+      if (list.length !== s.clients.length) summary.appendChild(el('span', '', '匹配 ' + list.length + ' 台'));
       summary.appendChild(el('span', 'cli-rate-dn', '↓ ' + rate('rx_bit_s')));
       summary.appendChild(el('span', 'cli-rate-up', '↑ ' + rate('tx_bit_s')));
       reset.disabled = !q && flt === 'all' && scope.value === 'all';
-      // Compact aligned 6-col table (#4, #8, #15): 终端设备 | IP / MAC | 实时频段与信号 | 当前应用 | 实时速率 | 操作
+      // Device identity and per-connection details remain in the inspector.
       tHost.appendChild(tbl([
         col('name', '终端设备', (r) => {
           const im = isMeshNode(r) ? nodeMeta(r) : idMeta(r);
           const vip = isVip(r);
           const otherGrp = r.member_groups.find((g) => !isVipGrp(g));
-          return h('div', { class: 'row cli-host-cell', onClick: () => openIns(r, 'info') },
+          return h('div', { class: 'row cli-host-cell', title: im || r.raw_hostname || r.display_name, onClick: () => openIns(r, 'info') },
             cliIco(r),
             two(
               el('div', 'row',
@@ -1309,21 +1309,18 @@ export async function renderView(ctx, subRoute) {
                 vip ? bdg('warn', 'VIP') : null,
                 r.static_bound ? bdg('info', '静态') : null,
                 otherGrp ? bdg('muted', otherGrp.name) : null),
-              im || (r.raw_hostname && r.raw_hostname !== r.display_name ? r.raw_hostname : '')
+              null
             )
           );
         }),
-        col('ip', 'IP / MAC', (r) => h('div', { class: 'cli-click-cell mono', onClick: () => openIns(r, 'info') },
-          el('div', 't-body', r.ip || '--'),
-          el('div', 't-micro t-muted', r.mac || '--')
+        col('ip', 'IP 地址', (r) => h('div', { class: 'cli-click-cell mono', onClick: () => openIns(r, 'info') },
+          el('div', 't-body', r.ip || '—')
         )),
-        col('access', '频段 / 协议与信号', (r) => {
+        col('access', '接入与信号', (r) => {
           const meta = resolveBandMeta(r, ov);
-          const extra = meta.variant !== 'mlo' && meta.band && meta.pillText.startsWith(meta.band + ' · ') ? meta.pillText.slice(meta.band.length + 3) : '';
-          const sub = [extra, isMeshNode(r) ? nodeMeta(r) : meta.detailText].filter(Boolean).join(' · ');
           return el('div', 'cli-cell-stack cli-link-cell',
             el('div', 'row', renderBandPill(meta), hasSignal(r) ? renderSignalBars(r.signal_dbm) : null),
-            sub ? el('div', 'mono hint', sub) : null);
+            meta.variant === 'offline' ? el('div', 'hint', meta.detailText) : null);
         }),
         col('app', '当前应用', (r) => {
           const liveApp = r.online !== false ? liveAppLookup.find(r) : null;
@@ -1346,8 +1343,7 @@ export async function renderView(ctx, subRoute) {
             ps.length ? el('div', 'row', ...ps) : null);
         }),
         col('rate', '实时速率', (r) => h('div', { class: 'cli-click-cell', onClick: () => openIns(r, 'conns') },
-          renderLiveRate(r),
-          el('div', 'mono hint', `${r.active_conns || 0} 连接 · ${r.hw_offload_conns || 0} 加速`)
+          renderLiveRate(r)
         ), { align: 'right' }),
         col('ops', '操作', (r) => {
           const vip = isVip(r), lim = isLim(r), blk = Boolean(r.blocked);
@@ -1396,11 +1392,11 @@ export async function renderView(ctx, subRoute) {
 
       clearEl(eHost);
       if (s.loadErr) eHost.appendChild(el('div', 'alert alert-warn spread', el('div', 0, el('strong', 'alert-title', '加载失败'), el('div', 'alert-body', s.loadErr)), B('重试', 'btn-sm', reload)));
-      const onSub = [off ? `总记录 ${all.length}（离线 ${off}）` : `共 ${all.length} 台`, blk ? `拉黑 ${blk}` : ''].filter(Boolean).join(' · ');
+      const onSub = [off ? `离线 ${off} 台` : '', blk ? `拉黑 ${blk}` : ''].filter(Boolean).join(' · ');
       putTiles([
         ['在线终端', String(on), onSub, 'ok'],
-        ['无线接入', String(wfOn), mlo ? `MLO ${mlo} 台` : wfAll > wfOn ? `含离线共 ${wfAll} 台` : '当前在线', 'neutral'],
-        ['有线接入', String(wdOn), wdAll > wdOn ? `含离线共 ${wdAll} 台` : '当前在线', 'neutral'],
+        ['无线接入', String(wfOn), mlo ? `MLO ${mlo} 台` : wfAll > wfOn ? `含离线共 ${wfAll} 台` : '', 'neutral'],
+        ['有线接入', String(wdOn), wdAll > wdOn ? `含离线共 ${wdAll} 台` : '', 'neutral'],
         ['硬件限速槽位', s.hasLimits ? `${s.limitsUsed}/${s.limitsMax}` : '--', !s.hasLimits ? '未采集' : s.limitsUsed ? `硬件生效 ${s.limitsProg} · 离线 ${s.limitsOff}` : '暂无限速', s.limitsUsed >= 28 ? 'warn' : 'neutral'],
       ]);
       const mloAll = all.filter(isMlo).length;

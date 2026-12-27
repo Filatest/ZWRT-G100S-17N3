@@ -15,7 +15,7 @@ use ferro_common::atomic_io;
 use ferro_common::json::JsonValue;
 use ferro_common::uci::UciPackage;
 
-use crate::config::{is_valid_netdev_name, parse_single_ip, IpsecGwConfig};
+use crate::config::{is_valid_netdev_name, parse_cidr_v4, parse_single_ip, IpsecGwConfig};
 use crate::sys::{resolve_root, CmdRunner, TPROXY_OWNER_FILE};
 
 pub const STATE_DIR: &str = "/etc/ipsec-gw";
@@ -533,6 +533,19 @@ pub fn setup_routes(
     remotes_v6: &[Ipv6Addr],
     runner: &dyn CmdRunner,
 ) -> Result<(), String> {
+    setup_routes_with_policy(root, cfg, remotes_v4, remotes_v6, runner, true)
+}
+
+/// Install `xfrm0` routing table `table` defaults and `pref 500` remote bypasses, optionally
+/// installing `pref 1000 fwmark -> table` hijack rules (`false` keeps fail-open bypass active).
+pub fn setup_routes_with_policy(
+    root: &Path,
+    cfg: &IpsecGwConfig,
+    remotes_v4: &[Ipv4Addr],
+    remotes_v6: &[Ipv6Addr],
+    runner: &dyn CmdRunner,
+    install_fwmark_rules: bool,
+) -> Result<(), String> {
     // Clean any previous tracked rules first (handles changed fwmark/table/remotes cleanly).
     if let Some(prev) = RouteState::load(root) {
         delete_scoped_rules(&prev, runner);
@@ -624,6 +637,65 @@ pub fn setup_routes(
         installed.remotes_v6.push(ip6.to_string());
     }
 
+    if install_fwmark_rules {
+        let _ = runner.run(
+            "ip",
+            &[
+                "rule", "del", "pref", "1000", "fwmark", &fwmark_spec, "lookup", &table_str,
+            ],
+            CMD_TIMEOUT_MS,
+        );
+        let m4 = runner.run(
+            "ip",
+            &[
+                "rule", "add", "pref", "1000", "fwmark", &fwmark_spec, "lookup", &table_str,
+            ],
+            CMD_TIMEOUT_MS,
+        )?;
+        if m4.code != 0 {
+            let _ = installed.save(root);
+            return Err(format!(
+                "failed adding IPv4 fwmark rule {fwmark_spec} -> table {table_str}: {}",
+                m4.stderr.trim()
+            ));
+        }
+
+        let _ = runner.run(
+            "ip",
+            &[
+                "-6", "rule", "del", "pref", "1000", "fwmark", &fwmark_spec, "lookup", &table_str,
+            ],
+            CMD_TIMEOUT_MS,
+        );
+        let m6 = runner.run(
+            "ip",
+            &[
+                "-6", "rule", "add", "pref", "1000", "fwmark", &fwmark_spec, "lookup", &table_str,
+            ],
+            CMD_TIMEOUT_MS,
+        )?;
+        if m6.code != 0 {
+            let _ = installed.save(root);
+            return Err(format!(
+                "failed adding IPv6 fwmark rule {fwmark_spec} -> table {table_str}: {}",
+                m6.stderr.trim()
+            ));
+        }
+    }
+
+    installed.save(root)?;
+    Ok(())
+}
+
+/// Seamless fail-open: withdraw ONLY the `pref 1000 fwmark -> table` hijack rules (v4/v6)
+/// so all LAN & router traffic falls through directly to WAN `main` table while keeping
+/// `xfrm0`, table `42`, `pref 500` remote bypasses, and `charon` alive for fast auto-recovery.
+pub fn withdraw_bypass_policy_rules(cfg: &IpsecGwConfig, runner: &dyn CmdRunner) {
+    if cfg.fwmark == 0 || cfg.route_table == 0 {
+        return;
+    }
+    let fwmark_spec = format!("0x{:02x}/0xff", cfg.fwmark);
+    let table_str = cfg.route_table.to_string();
     let _ = runner.run(
         "ip",
         &[
@@ -631,6 +703,23 @@ pub fn setup_routes(
         ],
         CMD_TIMEOUT_MS,
     );
+    let _ = runner.run(
+        "ip",
+        &[
+            "-6", "rule", "del", "pref", "1000", "fwmark", &fwmark_spec, "lookup", &table_str,
+        ],
+        CMD_TIMEOUT_MS,
+    );
+}
+
+/// Seamless auto-restore: re-install ONLY the `pref 1000 fwmark -> table` rules (v4/v6).
+pub fn restore_bypass_policy_rules(
+    cfg: &IpsecGwConfig,
+    runner: &dyn CmdRunner,
+) -> Result<(), String> {
+    let fwmark_spec = format!("0x{:02x}/0xff", cfg.fwmark);
+    let table_str = cfg.route_table.to_string();
+    withdraw_bypass_policy_rules(cfg, runner);
     let m4 = runner.run(
         "ip",
         &[
@@ -639,20 +728,11 @@ pub fn setup_routes(
         CMD_TIMEOUT_MS,
     )?;
     if m4.code != 0 {
-        let _ = installed.save(root);
         return Err(format!(
-            "failed adding IPv4 fwmark rule {fwmark_spec} -> table {table_str}: {}",
+            "failed restoring IPv4 fwmark rule {fwmark_spec} -> table {table_str}: {}",
             m4.stderr.trim()
         ));
     }
-
-    let _ = runner.run(
-        "ip",
-        &[
-            "-6", "rule", "del", "pref", "1000", "fwmark", &fwmark_spec, "lookup", &table_str,
-        ],
-        CMD_TIMEOUT_MS,
-    );
     let m6 = runner.run(
         "ip",
         &[
@@ -661,15 +741,26 @@ pub fn setup_routes(
         CMD_TIMEOUT_MS,
     )?;
     if m6.code != 0 {
-        let _ = installed.save(root);
         return Err(format!(
-            "failed adding IPv6 fwmark rule {fwmark_spec} -> table {table_str}: {}",
+            "failed restoring IPv6 fwmark rule {fwmark_spec} -> table {table_str}: {}",
             m6.stderr.trim()
         ));
     }
-
-    installed.save(root)?;
     Ok(())
+}
+
+/// Derive the point-to-point tunnel peer IPv4 (e.g. `10.250.0.2/30` -> `10.250.0.1`) for xfrm0 probes.
+pub fn tunnel_peer_v4(cfg: &IpsecGwConfig) -> Option<Ipv4Addr> {
+    let (addr, plen) = parse_cidr_v4(&cfg.tunnel_v4).ok()?;
+    if plen != 30 {
+        return None;
+    }
+    let bits = u32::from(addr);
+    match bits & 3 {
+        2 => Some(Ipv4Addr::from((bits & !3) | 1)),
+        1 => Some(Ipv4Addr::from((bits & !3) | 2)),
+        _ => None,
+    }
 }
 
 fn is_stock_nft_template(text: &str) -> bool {
