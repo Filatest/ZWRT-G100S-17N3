@@ -14,7 +14,7 @@ use crate::http::{extract_json_string, extract_json_u64, HttpRequest, HttpRespon
 use crate::receipt::HwProgrammed;
 use crate::snapshot::BoardCapabilities;
 
-use super::audit::evaluate_audit;
+use super::audit::evaluate_audit_for_board;
 use super::collect::{collect_audit_current, has_active_proxy_core};
 use super::live_exec::{
     is_live_execution, is_setup_completed, mark_setup_completed, run_reload_sync,
@@ -429,7 +429,7 @@ pub fn handle_setup_optimize(
 
     // 2. Capture pre-optimization audit state
     let before_cur = collect_audit_current(sysroot);
-    let before_report = evaluate_audit(&before_cur);
+    let before_report = evaluate_audit_for_board(&before_cur, board);
 
     if wan_action == WanAction::Pppoe
         && pppoe_user.is_empty()
@@ -869,14 +869,35 @@ pub fn handle_setup_optimize(
     }
 
     // ------------------------------------------------------------------------
-    // Step 4: Wi-Fi 7 Full-Speed (5G EHT160 + CN + MLO + optional SSID/key)
+    // Step 4: Wi-Fi Full-Speed (skipped cleanly on wired-only boards like PT1500)
     // ------------------------------------------------------------------------
-    if !wifi_optimize {
+    if !board.has_wifi {
+        steps.push(OptimizeStep {
+            id: "wifi",
+            title: "无线满速配置",
+            status: "skipped",
+            detail: if board.pe_free_for_wired_offload > 0 {
+                "纯有线机型（无无线硬件），已自动跳过无线配置；双 PE 引擎全部保留用于有线硬件卸载".to_string()
+            } else {
+                "纯有线机型（无无线硬件），已自动跳过无线配置".to_string()
+            },
+        });
+    } else if !wifi_optimize {
         steps.push(OptimizeStep {
             id: "wifi",
             title: "Wi-Fi 7 无线满速配置",
             status: "skipped",
             detail: "未勾选无线满速优化，保持当前无线配置不变".to_string(),
+        });
+    } else if !board.wifi_mlo_supported {
+        steps.push(OptimizeStep {
+            id: "wifi",
+            title: "Wi-Fi 6 无线配置保护",
+            status: "skipped",
+            detail: format!(
+                "当前机型使用 {} ({})，已跳过 ZTE Wi-Fi 7 EHT160/MLO 自动重写以保护无线配置",
+                board.wifi_driver, board.wifi_standard
+            ),
         });
     } else {
         let mut ok = true;
@@ -1302,9 +1323,9 @@ pub fn handle_setup_optimize(
 
     let after_report = if live {
         let refreshed = collect_audit_current(None);
-        evaluate_audit(&refreshed)
+        evaluate_audit_for_board(&refreshed, board)
     } else {
-        evaluate_audit(&projected)
+        evaluate_audit_for_board(&projected, board)
     };
 
     let note = if !ok {

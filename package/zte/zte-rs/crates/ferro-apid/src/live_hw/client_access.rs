@@ -44,6 +44,7 @@ pub(crate) fn is_lan_neighbor_dev(dev: &str) -> bool {
     matches!(dev, "" | "br-lan" | "mesh-eth")
         || dev.starts_with("lan")
         || dev.starts_with("eth")
+        || dev.starts_with("sfp")
         || is_local_wifi_dev(dev)
 }
 
@@ -57,8 +58,22 @@ impl ClientAccess {
             }
         } else if matches!(
             name.as_str(),
-            "lan1" | "lan2" | "lan3" | "lan4" | "lan5" | "fttr0" | "mesh-eth"
-        ) {
+            "lan1"
+                | "lan2"
+                | "lan3"
+                | "lan4"
+                | "lan5"
+                | "fttr0"
+                | "mesh-eth"
+                | "sfp"
+                | "sfp-lan"
+                | "sfp-wan"
+                | "sfp0"
+                | "sfp1"
+        ) || name
+            .strip_prefix("eth")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        {
             Self {
                 kind: AccessKind::Wired,
                 port_label: if name == "mesh-eth" {

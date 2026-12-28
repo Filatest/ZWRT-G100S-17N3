@@ -351,11 +351,10 @@ impl ChannelHub {
             }
 
             let gen = next_gen();
-            let mut ev = epoll_event {
-                events: EPOLLIN,
-                pad: 0,
-                data: ep_make_token(EpKind::HubMcast, self.slot as u16, gen),
-            };
+            let mut ev = epoll_event::new(
+                EPOLLIN,
+                ep_make_token(EpKind::HubMcast, self.slot as u16, gen),
+            );
             if unsafe { libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
                 unsafe { libc_ffi::close(fd) };
                 return Err(());
@@ -552,11 +551,10 @@ impl ChannelHub {
 
         let rtp_gen = next_gen();
         let rtcp_gen = next_gen();
-        let mut ev1 = epoll_event {
-            events: EPOLLIN,
-            pad: 0,
-            data: ep_make_token(EpKind::HubFccRtp, self.slot as u16, rtp_gen),
-        };
+        let mut ev1 = epoll_event::new(
+            EPOLLIN,
+            ep_make_token(EpKind::HubFccRtp, self.slot as u16, rtp_gen),
+        );
         if unsafe { libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_ADD, rtp_fd, &mut ev1) } < 0 {
             unsafe {
                 libc_ffi::close(rtp_fd);
@@ -565,11 +563,10 @@ impl ChannelHub {
             return Err(());
         }
 
-        let mut ev2 = epoll_event {
-            events: EPOLLIN,
-            pad: 0,
-            data: ep_make_token(EpKind::HubFccRtcp, self.slot as u16, rtcp_gen),
-        };
+        let mut ev2 = epoll_event::new(
+            EPOLLIN,
+            ep_make_token(EpKind::HubFccRtcp, self.slot as u16, rtcp_gen),
+        );
         if unsafe { libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_ADD, rtcp_fd, &mut ev2) } < 0 {
             unsafe {
                 libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_DEL, rtp_fd, std::ptr::null_mut());

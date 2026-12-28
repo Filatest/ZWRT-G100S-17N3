@@ -15,15 +15,35 @@ use crate::snapshot::resolve_in_sysroot;
 const POOLS: [&str; 8] = ["bmu", "se_hash", "idm", "ipsec", "woe_ddr", "tcf", "secmon", "other"];
 
 fn pool_index(name: &str) -> usize {
+    if name.starts_with("lan-deepq") {
+        return 0;
+    }
+    if name.starts_with("tz@") || name.starts_with("tz-smc") {
+        return 6;
+    }
     match name {
         "bmu-reserved-memory" | "bmu" => 0,
-        "se-hash-reserved-memory" | "se" => 1,
+        "se-hash-reserved-memory" | "se-hash" | "se" => 1,
         "idm-reserved-memory" | "idm" => 2,
         "buffer@8f800000" => 3,
-        "buffer@93000000" => 4,
+        "buffer@92000000" | "buffer@93000000" => 4,
         "buffer@95000000" => 5,
-        "buffer@9ff70000" => 6,
-        _ => 7,
+        "buffer@9ff70000" | "buffer@9ef80000" => 6,
+        _ => {
+            if name.starts_with("wo-emi")
+                || name.starts_with("wo-ilm")
+                || name.starts_with("wo-dlm")
+                || name.starts_with("wo-data")
+                || name.starts_with("wo-boot")
+                || name.starts_with("wed")
+            {
+                4 // woe_ddr / WED offload carveout
+            } else if name.starts_with("secmon") {
+                6 // secmon
+            } else {
+                7
+            }
+        }
     }
 }
 

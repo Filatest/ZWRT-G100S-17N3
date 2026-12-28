@@ -47,7 +47,7 @@ git init ~/zwrt-310   # 或用已推送的官方仓库/本地 shallow 快照同�
 # （实际流程：Mac 端 `git fetch --depth=1 <repo> RELEASE_SHA` 后打包浅快照传给 VM，保留 ~/zwrt/dl）
 cd ~/zwrt-310 && git checkout -f RELEASE_SHA && git status --short
 [ -e dl ] || ln -s ~/zwrt/dl dl
-export APKKEY=/Users/heroicus/.zwrt-keys/apk-private-key.pem
+export APKKEY=$ZWRT_KEY_DIR/apk-private-key.pem
 openssl pkey -in "$APKKEY" -pubout -out public-key.pem && chmod 644 public-key.pem
 openssl pkey -pubin -in public-key.pem -outform DER | sha256sum   # 必须 56b9ce03…f12f2c
 ./scripts/feeds update -a && ./scripts/feeds install -a
@@ -91,10 +91,10 @@ tools/g100s-17n3/stage-dual-release.sh ~/g100-out   # 单参数官方门禁：�
 ## 4. 取回产物、OTA 离线签名、checksums、manifest
 
 ```sh
-DEST=/Users/heroicus/ChatGPT/光猫优化/firmware/FerroOS-G100-v3.1.1-test
+DEST=<release-out>/FerroOS-G100-v3.1.1-test
 mkdir -p "$DEST"
 limactl shell zwrt-build tar -C ~/g100-out -cf - release kmods | tar -C "$DEST" -xf -
-REPO=/Users/heroicus/ChatGPT/光猫优化/ZWRT-310
+REPO=<repo-root>
 PUB=$REPO/package/zte/zte-core/files/usr/share/zte-ota/keys/release-current.pub
 SEC=$HOME/.zwrt-keys/release-current.sec
 PY=/private/tmp/otavenv/bin/python

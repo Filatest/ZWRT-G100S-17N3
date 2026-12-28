@@ -626,7 +626,7 @@ return baseclass.extend({
 ```bash
 # 1. 发布稳定版（stable）清单
 tools/g100s-17n3/gen-ota-manifest.py \
-  --release-dir /Users/heroicus/Desktop/ZWRT-2.0-iStoreOS \
+  --release-dir /path/to/FerroOS-release \
   --tag v2.0.0 \
   --channel stable \
   --min-version 1.0.0 \

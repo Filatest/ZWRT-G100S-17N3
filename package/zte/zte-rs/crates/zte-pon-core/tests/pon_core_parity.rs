@@ -396,7 +396,7 @@ fn test_tagh0201_parser_and_board_quirks() {
     blob.extend_from_slice(&[0u8; 12]); // header is 20 bytes total
     push_tlv(&mut blob, 256, &[0x02, 0x27, 0x91, 0x33, 0xaa, 0xbb]);
     blob.push(0x00); // 1-byte pad to verify +1 alignment resync
-    push_tlv(&mut blob, 512, b"ZTEGD73D3507\0");
+    push_tlv(&mut blob, 512, b"ZTEG12345678\0");
     push_tlv(&mut blob, 515, b"V3.0 ");
     push_tlv(&mut blob, 516, b"ZTE ZXEN G100S-17N3 ");
     push_tlv(&mut blob, 2176, b"RCOM"); // F7005MV3 placeholder -> overridden by SN12!
@@ -408,9 +408,9 @@ fn test_tagh0201_parser_and_board_quirks() {
     let fac = parse_paramtag_buf(&blob).expect("parse tagh");
     assert!(fac.valid);
     assert_eq!(fac.mac, "02:27:91:33:aa:bb");
-    assert_eq!(fac.sn, "ZTEGD73D3507");
+    assert_eq!(fac.sn, "ZTEG12345678");
     assert_eq!(fac.vendor_id, "ZTEG");
-    assert_eq!(fac.vssn, "D73D3507");
+    assert_eq!(fac.vssn, "12345678");
     assert_eq!(fac.hw_ver, "V3.0");
     assert_eq!(fac.model, "ZTE ZXEN G100S-17N3");
     assert_eq!(fac.regid, "REG123456");
@@ -471,7 +471,7 @@ config pon 'pon'
     assert_eq!(cfg.loid, "LEGACY_LOID"); // legacy fills empty option
     assert!(cfg.loid_passwd.is_empty()); // NEVER backfilled from factory!
     assert!(cfg.regid.is_empty()); // NEVER backfilled from factory!
-    assert_eq!(cfg.sn, "ZTEGD73D3507"); // hardware SN defaulted from factory
+    assert_eq!(cfg.sn, "ZTEG12345678"); // hardware SN defaulted from factory
     assert_eq!(cfg.hw_ver, "V3.0");
     assert_eq!(cfg.equipment_id, "G100S-17N3");
     assert_eq!(cfg.enh_row_mode, EnhRowMode::ItuHmacSha256);
@@ -493,8 +493,8 @@ config pon 'pon'
         Some(("/dev/mtd3".to_string(), "mtd3".to_string()))
     );
     assert_eq!(
-        parse_sn_8b("ZTEGD73D3507"),
-        Some([b'Z', b'T', b'E', b'G', 0xd7, 0x3d, 0x35, 0x07])
+        parse_sn_8b("ZTEG12345678"),
+        Some([b'Z', b'T', b'E', b'G', 0x12, 0x34, 0x56, 0x78])
     );
     assert!(parse_mac_str("01:00:5e:00:00:01").is_none()); // multicast rejected
     assert!(parse_mac_str("00:00:00:00:00:00").is_none()); // zero rejected

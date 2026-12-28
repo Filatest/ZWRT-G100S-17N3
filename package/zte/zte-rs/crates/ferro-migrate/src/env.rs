@@ -20,8 +20,117 @@ pub const G100_BOARDS: &[&str] = &[
     "zte,g100p-17n6",
 ];
 
+// Preserve Syzygy brick-prevention guard: NEVER include zte,g7615-cmcc or zte,hx5-fm1pro.
+pub const ZX279132_BOARDS: &[&str] = &[
+    "zte,g7615",
+    "zte,g7615-cu",
+    "zte,g7615-ct",
+    "zte,g7615a",
+    "zte,zxhn-g7615a",
+];
+
+pub const G7715V5_BOARDS: &[&str] = &[
+    "zte,g7715v5",
+    "zte,zxhn-g7715v5",
+    "zte,zx279133-g7715v5",
+];
+
+pub const F7015TV3_BOARDS: &[&str] = &["zte,f7015tv3", "zte,zxhn-f7015tv3"];
+
 pub const SR1010_BOARDS: &[&str] = &["zte,zx279133-sr1010", "zte,zx279133-sr1010-max"];
 
+pub const BPI_R4_BOARDS: &[&str] = &[
+    "bananapi,bpi-r4",
+    "bananapi,bpi-r4-poe",
+    "bananapi,bpi-r4-2g5",
+];
+
+pub const FILOGIC_830_BOARDS: &[&str] = &[
+    "glinet,gl-mt6000",
+    "glinet_gl-mt6000",
+    "xiaomi,redmi-router-ax6000-ubootmod",
+    "xiaomi_redmi-router-ax6000-ubootmod",
+];
+
+pub const FILOGIC_WIFI7_BOARDS: &[&str] = &[
+    "asus,zenwifi-bt8",
+    "asus_zenwifi-bt8",
+    "asus,zenwifi-bt8-ubootmod",
+    "asus_zenwifi-bt8-ubootmod",
+    "glinet,gl-mt3600be",
+    "glinet_gl-mt3600be",
+];
+
+pub const ROCKCHIP_NANOPI_BOARDS: &[&str] = &[
+    "friendlyarm,nanopi-r6s",
+    "friendlyarm,nanopi-r6c",
+    "friendlyarm,nanopi-r5s",
+];
+
+pub const ROCKCHIP_SOC_COMPATIBLES: &[&str] = &["rockchip,rk3588s", "rockchip,rk3568"];
+
+pub const TAURUS_SOC_COMPATIBLES: &[&str] = &[
+    "realtek,rtl9617c",
+    "realtek,rtl9615c",
+    "realtek,rtl9607dm",
+    "realtek,rtl9607dq",
+    "realtek,taurus",
+];
+
+pub const REALTEK_TAURUS_BOARDS: &[&str] = &[
+    "youhua,pt1500-h10-2p5g",
+    "youhua,pt1500-h01-2p5g",
+    "youhua,pt1570-h10-ct-2p5g",
+    "youhua,pt1570-h10-cu-2p5g",
+    "youhua,pt1570-r10-4ge",
+    "youhua,pt1570-r10",
+    "tianyi,tyfca1-2p5g",
+];
+
+pub const WIRED_ONLY_TAURUS_BOARDS: &[&str] = &[
+    "youhua,pt1500-h10-2p5g",
+    "youhua,pt1500-h01-2p5g",
+];
+
+pub const TYFZA1_BOARDS: &[&str] = &[
+    "tianyi,tyfza1-2p5g",
+    "tianyi_tyfza1-2p5g",
+    "tianyi_tyfza1_2p5g",
+    "chinatelecom,tyfza1-2p5g",
+    "chinatelecom_tyfza1-2p5g",
+    "tianyi,tyfza1",
+    "tianyi_tyfza1",
+    "tianyi,tyfza1-2p5g-asic",
+    "tianyi_tyfza1-2p5g-asic",
+    "tianyi_tyfza1_2p5g_asic",
+    "chinatelecom,tyfza1-2p5g-asic",
+    "chinatelecom_tyfza1-2p5g-asic",
+    "tianyi,tyfza1-4ge",
+    "tianyi_tyfza1-4ge",
+    "tianyi_tyfza1_4ge",
+    "chinatelecom,tyfza1-4ge",
+    "chinatelecom_tyfza1-4ge",
+    "tianyi,tyfza1-4ge-asic",
+    "tianyi_tyfza1-4ge-asic",
+    "tianyi_tyfza1_4ge_asic",
+    "chinatelecom,tyfza1-4ge-asic",
+    "chinatelecom_tyfza1-4ge-asic",
+];
+
+fn is_taurus_compat_token(raw: &str) -> bool {
+    let lc = raw.trim().to_ascii_lowercase();
+    TAURUS_SOC_COMPATIBLES.contains(&lc.as_str())
+        || REALTEK_TAURUS_BOARDS.contains(&lc.as_str())
+        || TYFZA1_BOARDS.contains(&lc.as_str())
+        || lc.starts_with("tianyi,tyfza1")
+        || lc.starts_with("tianyi_tyfza1")
+        || lc.starts_with("tianyi,tyfca1")
+        || lc.starts_with("chinatelecom,tyfza1")
+        || lc.starts_with("chinatelecom_tyfza1")
+        || lc.starts_with("youhua,pt1500")
+        || lc.starts_with("youhua,pt1570")
+        || lc == "vsol,hg325ax30"
+}
 /// Root-scoped execution context (`/` on device, `<tempdir>` in host tests).
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -113,6 +222,78 @@ impl Env {
             .any(|c| G100_BOARDS.contains(&c.as_str()))
     }
 
+    pub fn is_zx279132_board(&self) -> bool {
+        let board = self.board_name();
+        if ZX279132_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| ZX279132_BOARDS.contains(&c.as_str()))
+    }
+
+    pub fn is_g7715v5(&self) -> bool {
+        let board = self.board_name();
+        if G7715V5_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| G7715V5_BOARDS.contains(&c.as_str()))
+    }
+
+    pub fn is_f7015tv3_board(&self) -> bool {
+        let board = self.board_name();
+        if F7015TV3_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| F7015TV3_BOARDS.contains(&c.as_str()))
+    }
+
+    /// True on any supported FerroOS ZTE ONU board (G100 ZX279133 family, G7715V5, F7015TV3, or G7615/G7615A ZX279132).
+    pub fn is_ferro_onu_board(&self) -> bool {
+        self.is_g100_board()
+            || self.is_g7715v5()
+            || self.is_f7015tv3_board()
+            || self.is_zx279132_board()
+    }
+
+    /// True ONLY on boards with MediaTek MT7993/MT7996 (`mt7996e`) Wi-Fi 7 hardware.
+    pub fn has_mt7996_wifi7(&self) -> bool {
+        self.is_g100_board()
+    }
+
+    /// True ONLY on boards carrying the ZX279201 companion switch (`zx201_conduit`, `g100s-lowlat`).
+    pub fn has_zx279201_conduit(&self) -> bool {
+        self.is_g100_board() || self.is_g7715v5()
+    }
+
+    /// Safe hardware CPUFreq ceiling in kHz (`1050000` on TYFCA1 RTL9607DM,
+    /// `1100000` on ZX279132, `1200000` on ZX279133 / RTL9617C).
+    pub fn cpu_safe_max_khz(&self) -> u32 {
+        if self.is_tyfca1_board() {
+            1_050_000
+        } else if self.is_zx279132_board() {
+            1_100_000
+        } else {
+            1_200_000
+        }
+    }
+
+    /// Default CPUFreq floor in kHz (`400000` on Realtek Taurus, `500000` on ZX279132,
+    /// `688128` on ZX279133).
+    pub fn cpu_default_min_khz(&self) -> &'static str {
+        if self.is_taurus_board() {
+            "400000"
+        } else if self.is_zx279132_board() {
+            "500000"
+        } else {
+            "688128"
+        }
+    }
+
     pub fn is_g100s_lan_100(&self) -> bool {
         let board = self.board_name();
         if matches!(board.as_str(), "zte,g100s-17n3" | "zte,zxen-g100s-17n3") {
@@ -137,6 +318,165 @@ impl Env {
         SR1010_BOARDS.contains(&board.as_str())
     }
 
+    pub fn is_bpi_r4_board(&self) -> bool {
+        let board = self.board_name();
+        if BPI_R4_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| BPI_R4_BOARDS.contains(&c.as_str()))
+    }
+
+    pub fn is_filogic_830_board(&self) -> bool {
+        let board = self.board_name().to_ascii_lowercase();
+        if FILOGIC_830_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| FILOGIC_830_BOARDS.contains(&c.to_ascii_lowercase().as_str()))
+    }
+
+    pub fn is_filogic_wifi7_board(&self) -> bool {
+        let board = self.board_name().to_ascii_lowercase();
+        if FILOGIC_WIFI7_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| FILOGIC_WIFI7_BOARDS.contains(&c.to_ascii_lowercase().as_str()))
+    }
+
+    pub fn is_mtk_filogic_board(&self) -> bool {
+        if self.is_bpi_r4_board() || self.is_filogic_830_board() || self.is_filogic_wifi7_board() {
+            return true;
+        }
+        self.dt_compatibles().iter().any(|c| {
+            let lc = c.to_ascii_lowercase();
+            matches!(
+                lc.as_str(),
+                "mediatek,mt7986a"
+                    | "mediatek,mt7986b"
+                    | "mediatek,mt7988a"
+                    | "mediatek,mt7988d"
+                    | "mediatek,mt7987a"
+            )
+        })
+    }
+
+    pub fn is_rockchip_board(&self) -> bool {
+        let board = self.board_name();
+        if ROCKCHIP_NANOPI_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles().iter().any(|c| {
+            ROCKCHIP_NANOPI_BOARDS.contains(&c.as_str())
+                || ROCKCHIP_SOC_COMPATIBLES.contains(&c.as_str())
+        })
+    }
+
+    pub fn is_taurus_board(&self) -> bool {
+        if self.is_tyfza1_board() || is_taurus_compat_token(&self.board_name()) {
+            return true;
+        }
+        if self.dt_compatibles().iter().any(|c| is_taurus_compat_token(c)) {
+            return true;
+        }
+        self.path("/sys/bus/platform/devices/4f5500000.pon").exists()
+    }
+
+    pub fn is_realtek_taurus_board(&self) -> bool {
+        self.is_taurus_board()
+    }
+
+    pub fn is_wired_only_taurus_board(&self) -> bool {
+        let board = self.board_name();
+        if WIRED_ONLY_TAURUS_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| WIRED_ONLY_TAURUS_BOARDS.contains(&c.as_str()))
+    }
+
+    pub fn is_tyfca1_board(&self) -> bool {
+        let board = self.board_name();
+        if board == "tianyi,tyfca1-2p5g" {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| c == "tianyi,tyfca1-2p5g")
+    }
+
+    pub fn is_tyfza1_board(&self) -> bool {
+        let board = self.board_name().to_ascii_lowercase();
+        if TYFZA1_BOARDS.contains(&board.as_str()) {
+            return true;
+        }
+        self.dt_compatibles()
+            .iter()
+            .any(|c| TYFZA1_BOARDS.contains(&c.to_ascii_lowercase().as_str()))
+    }
+
+    /// Detect generic `x86_64` boards (DMI table, `openwrt_release` `x86/64`, x86 board slug,
+    /// or live `x86_64` target without ZTE DeviceTree) while never matching ZTE ONTs.
+    pub fn is_x86_64_board(&self) -> bool {
+        let compat = self.dt_compatibles();
+        if compat
+            .iter()
+            .any(|c| c.to_ascii_lowercase().starts_with("zte,"))
+        {
+            return false;
+        }
+        let board = self.board_name();
+        let lc = board.to_ascii_lowercase();
+        if lc.starts_with("zte,") || lc.starts_with("zte_") {
+            return false;
+        }
+        if matches!(
+            lc.as_str(),
+            "x86,generic" | "generic,x86-64" | "x86-64" | "x86-64-generic" | "x86_64" | "x86/64"
+        ) || lc.contains("qemu")
+            || lc.contains("vmware")
+            || lc.contains("virtualbox")
+            || lc.contains("bochs")
+            || lc.contains("proxmox")
+            || lc.contains("hyper-v")
+        {
+            return true;
+        }
+        if compat.is_empty() {
+            let has_dmi = ["sys_vendor", "board_vendor", "product_name", "board_name", "bios_vendor"]
+                .iter()
+                .any(|f| {
+                    self.read_trimmed(&format!("/sys/devices/virtual/dmi/id/{f}"))
+                        .is_some_and(|v| !v.is_empty())
+                });
+            if has_dmi {
+                return true;
+            }
+            if let Some(rel) = self.read_to_string("/etc/openwrt_release") {
+                if rel.lines().any(|line| {
+                    let t = line.trim();
+                    t.strip_prefix("DISTRIB_TARGET=")
+                        .map(|v| v.trim().trim_matches(['\'', '"']) == "x86/64")
+                        .unwrap_or(false)
+                        || t.strip_prefix("DISTRIB_ARCH=")
+                            .map(|v| v.trim().trim_matches(['\'', '"']) == "x86_64")
+                            .unwrap_or(false)
+                }) {
+                    return true;
+                }
+            }
+            if self.is_live && cfg!(target_arch = "x86_64") {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn has_pon_hardware(&self) -> bool {
         self.path("/sys/firmware/devicetree/base/soc/ethernet@19000000/pon")
             .is_dir()
@@ -147,7 +487,9 @@ impl Env {
                 .path("/proc/device-tree/soc/ethernet@19000000/pon")
                 .is_dir()
             || self.path("/proc/device-tree/soc/nppt@19000000/pon").is_dir()
+            || self.path("/sys/bus/platform/devices/4f5500000.pon").exists()
             || self.exists("/dev/zte-pon")
+            || self.is_realtek_taurus_board()
             || self.find_pon_netdev().is_some()
     }
 
@@ -171,8 +513,14 @@ impl Env {
                 }
             }
         }
+        if self.path("/sys/class/net/pon0").is_dir() {
+            return Some("pon0".to_string());
+        }
         if self.path("/sys/class/net/pon").is_dir() {
             return Some("pon".to_string());
+        }
+        if self.path("/sys/class/net/pon0").is_dir() {
+            return Some("pon0".to_string());
         }
         None
     }
@@ -250,6 +598,13 @@ impl Env {
                 }
             }
         }
+        if let Some(raw_mac) =
+            self.read_trimmed("/sys/bus/platform/devices/4f5500000.pon/factory_onu_mac")
+        {
+            if let Some(mac) = parse_mac_str(&raw_mac) {
+                return Some(mac);
+            }
+        }
         None
     }
 
@@ -294,7 +649,15 @@ impl Env {
             }
         }
 
-        for dev in ["wan", "pon", "eth0", "lan1", "lan2", "lan3", "lan4"] {
+        let devs: &[&str] = if self.is_x86_64_board() {
+            &["eth0", "eth1", "eth2", "wan", "lan1", "lan2", "lan3", "lan4"]
+        } else {
+            &[
+                "sfp-wan", "wan", "pon", "pon0", "sfp-lan", "eth2", "eth1", "eth0", "lan1",
+                "lan2", "lan3", "lan4",
+            ]
+        };
+        for dev in devs {
             if let Some(mac) = self.read_non_la_netdev_mac(dev) {
                 return Some(mac);
             }

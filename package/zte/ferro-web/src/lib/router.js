@@ -257,6 +257,36 @@ const SIDEBAR_SUB_ALIASES = {
   'lab/ab': 'lab/hwdiag',
 };
 
+export function isSubVisibleForCaps(route, caps) {
+  if (!caps || typeof caps !== 'object') return true;
+  if (route === 'wan/pon' && caps.has_pon === false) return false;
+  if (route === 'wireless/fttr' && caps.has_fttr === false) return false;
+  if (route.startsWith('wireless/') && route !== 'wireless/fttr' && caps.has_wifi === false) return false;
+  return true;
+}
+
+export function filterSubmenusForCaps(domainKey, caps) {
+  const list = SIDEBAR_SUBMENUS[domainKey] || [];
+  if (!caps || typeof caps !== 'object') return list;
+  return list.filter((it) => isSubVisibleForCaps(it.route, caps));
+}
+
+export function filterDomainsForCaps(caps) {
+  if (!caps || typeof caps !== 'object') return NAV_DOMAINS;
+  return NAV_DOMAINS.filter((dom) => {
+    if (dom.key === 'wireless' && caps.has_wifi === false && caps.has_fttr === false) return false;
+    return true;
+  });
+}
+
+export function defaultRouteForDomain(dom, caps) {
+  if (!dom || dom.key === 'overview') return 'overview';
+  const subs = filterSubmenusForCaps(dom.key, caps);
+  const defRoute = `${dom.key}/${dom.defaultSub}`;
+  if (subs.some((s) => s.route === defRoute)) return defRoute;
+  return subs[0]?.route || defRoute;
+}
+
 export function resolveSidebarSubItem(domainKey, subRoute) {
   const list = SIDEBAR_SUBMENUS[domainKey] || [];
   if (!list.length) return null;
@@ -326,15 +356,16 @@ const EXTRA_SEARCH_ENTRIES = [
   { domain: 'lab', domainTitle: '硬件诊断', route: 'lab/blackbox', title: '17 分钟运行黑匣子与回放', keywords: '黑匣子 回放 时间轴 冻结 故障 导出' },
 ];
 
-export function getSearchableRoutes() {
+export function getSearchableRoutes(caps = null) {
   const seen = new Set();
   const out = [];
   for (const item of EXTRA_SEARCH_ENTRIES) {
+    if (!isSubVisibleForCaps(item.route, caps)) continue;
     seen.add(item.route);
     out.push(item);
   }
-  for (const d of NAV_DOMAINS) {
-    for (const sub of SIDEBAR_SUBMENUS[d.key] || []) {
+  for (const d of filterDomainsForCaps(caps)) {
+    for (const sub of filterSubmenusForCaps(d.key, caps)) {
       if (!seen.has(sub.route)) {
         seen.add(sub.route);
         out.push({ domain: d.key, domainTitle: d.title, route: sub.route, title: sub.title, keywords: '' });

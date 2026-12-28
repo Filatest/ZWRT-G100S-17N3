@@ -16,7 +16,7 @@ use crate::env::{format_mac_colon, run_quiet, Env};
 /// (supporting `zte,zxen-g100s-17n3` too!) and neither `eth0` nor `zx201_conduit` appears
 /// anywhere in `/etc/config/network`.
 pub fn reconcile_r1_zx201_conduit_guard(env: &Env) -> Result<bool, String> {
-    if !env.is_g100_board() {
+    if !env.has_zx279201_conduit() {
         return Ok(false);
     }
     let board = env.board_name();
@@ -233,7 +233,7 @@ fn is_published_g100_kmods_url(s: &str) -> bool {
 /// Comment non-existent `targets/zte/zx279133` in `distfeeds.list` and sync published
 /// `g100s-kmods.list` URL dynamically from `/etc/zwrt_version` (zero hardcoded version!).
 pub fn reconcile_r4_kmods_and_distfeeds(env: &Env) -> Result<bool, String> {
-    if !env.is_g100_board() {
+    if !env.is_ferro_onu_board() {
         return Ok(false);
     }
     let mut changed = false;
@@ -269,10 +269,18 @@ pub fn reconcile_r4_kmods_and_distfeeds(env: &Env) -> Result<bool, String> {
     }
 
     // 2. Remove legacy zwrt-g100s-kmods.list
+    if !env.is_g100_board() {
+        return Ok(changed);
+    }
     let legacy_feed = env.path("/etc/apk/repositories.d/zwrt-g100s-kmods.list");
     if legacy_feed.exists() {
         let _ = fs::remove_file(&legacy_feed);
         changed = true;
+    }
+
+    // G100S/G100P signed kmods feed applies strictly to G100 ZX279133 boards, never ZX279132.
+    if !env.is_g100_board() {
+        return Ok(changed);
     }
 
     // 3. Dynamic g100s-kmods.list URL from /etc/zwrt_version
@@ -422,8 +430,12 @@ pub fn reconcile_r5_unshadow_rc_local_and_keep(env: &Env) -> Result<bool, String
         prune_lines.insert(MCODE_PATH);
     }
 
-    // 3. Ensure /etc/ferro dir & keep entry on G100; update /etc/sysupgrade.conf atomically
-    let ensure_ferro_keep = env.is_g100_board();
+    // 3. Ensure /etc/ferro dir & keep entry on FerroOS boards; update /etc/sysupgrade.conf atomically
+    let ensure_ferro_keep = env.is_ferro_onu_board()
+        || env.is_mtk_filogic_board()
+        || env.is_rockchip_board()
+        || env.is_x86_64_board()
+        || env.is_taurus_board();
     if ensure_ferro_keep {
         let _ = atomic_io::ensure_dir(&env.path("/etc/ferro"), 0o755);
     }
@@ -468,8 +480,8 @@ pub fn reconcile_r5_unshadow_rc_local_and_keep(env: &Env) -> Result<bool, String
         }
     }
 
-    // 4. Strip legacy exact 2-line mt7996e IRQ stanza from /etc/rc.local
-    if env.is_g100_board() && env.is_regular_file("/etc/rc.local") {
+    // 4. Strip legacy exact 2-line mt7996e IRQ stanza from /etc/rc.local (MT7996 Wi-Fi 7 boards only)
+    if env.has_mt7996_wifi7() && env.is_regular_file("/etc/rc.local") {
         let rc_path = env.path("/etc/rc.local");
         if let Ok(text) = fs::read_to_string(&rc_path) {
             const LINE1: &str = "MT_IRQ=$(awk -F: '/mt7996e/{gsub(/ /,\"\",$1); print $1; exit}' /proc/interrupts)";
@@ -697,7 +709,7 @@ pub fn reconcile_r8_ttyd_init_guard_nonfatal(
     env: &Env,
     warnings: &mut Vec<String>,
 ) -> bool {
-    if !env.is_g100_board() {
+    if !env.is_ferro_onu_board() {
         return false;
     }
     let mut changed = false;
@@ -988,7 +1000,7 @@ pub fn reconcile_r9_leds(env: &Env) -> Result<bool, String> {
 /// R10 — `lowlat_boot_kick`:
 /// Start `g100s-lowlat` ONLY if live and explicitly enabled (respects user-disabled state!).
 pub fn reconcile_r10_lowlat_boot_kick(env: &Env) {
-    if !env.is_g100_board() || !env.is_live {
+    if !env.has_zx279201_conduit() || !env.is_live {
         return;
     }
     if env.is_executable("/etc/init.d/g100s-lowlat") && env.service_is_enabled("g100s-lowlat") {
@@ -1050,8 +1062,12 @@ pub fn reconcile_r11_v602_daemon_and_sysctl_hygiene(env: &Env) -> Result<bool, S
         }
     }
 
-    // 3. Managed 96-g100-conntrack.conf -> nf_conntrack_max=16384 (never touches user overrides)
-    if env.path("/etc/sysctl.d").is_dir() {
+    // 3. Managed 96-g100-conntrack.conf -> nf_conntrack_max=16384 (skip on Filogic / Rockchip / x86_64)
+    if !env.is_mtk_filogic_board()
+        && !env.is_rockchip_board()
+        && !env.is_x86_64_board()
+        && env.path("/etc/sysctl.d").is_dir()
+    {
         let ct_path = env.path("/etc/sysctl.d/96-g100-conntrack.conf");
         let is_symlink = fs::symlink_metadata(&ct_path)
             .map(|m| m.file_type().is_symlink())

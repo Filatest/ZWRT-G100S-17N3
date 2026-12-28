@@ -272,12 +272,58 @@ pub struct pollfd {
     pub revents: i16,
 }
 
+/// Linux `struct epoll_event`.
+///
+/// ABI note: Linux `x86_64` defines `struct epoll_event` with `__attribute__((__packed__))`
+/// (12 bytes, `offsetof(data) == 4`, `alignof == 1`), whereas `aarch64` uses natural
+/// 8-byte alignment (16 bytes, `offsetof(data) == 8`, `alignof == 8`).
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+#[derive(Copy)]
+pub struct epoll_event {
+    pub events: u32,
+    pub data: u64,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Copy)]
 pub struct epoll_event {
     pub events: u32,
     pub pad: u32, // aarch64 has 8-byte alignment for epoll_data (non-packed on aarch64!)
     pub data: u64,
+}
+
+impl Clone for epoll_event {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl Default for epoll_event {
+    #[inline]
+    fn default() -> Self {
+        Self::new(0, 0)
+    }
+}
+
+impl epoll_event {
+    #[inline]
+    pub const fn new(events: u32, data: u64) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self { events, data }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self {
+                events,
+                pad: 0,
+                data,
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -609,6 +655,39 @@ impl Drop for OwnedFd {
             unsafe {
                 close(self.0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoll_event_matches_linux_target_arch_abi() {
+        let ev = epoll_event::new(EPOLLIN | EPOLLOUT, 0x1122_3344_5566_7788);
+        let events = ev.events;
+        let data = ev.data;
+        assert_eq!(events, EPOLLIN | EPOLLOUT);
+        assert_eq!(data, 0x1122_3344_5566_7788);
+        let def = epoll_event::default();
+        let def_ev = def.events;
+        let def_data = def.data;
+        assert_eq!((def_ev, def_data), (0, 0));
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(std::mem::size_of::<epoll_event>(), 12);
+            assert_eq!(std::mem::align_of::<epoll_event>(), 1);
+            assert_eq!(std::mem::offset_of!(epoll_event, events), 0);
+            assert_eq!(std::mem::offset_of!(epoll_event, data), 4);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(std::mem::size_of::<epoll_event>(), 16);
+            assert_eq!(std::mem::align_of::<epoll_event>(), 8);
+            assert_eq!(std::mem::offset_of!(epoll_event, events), 0);
+            assert_eq!(std::mem::offset_of!(epoll_event, data), 8);
         }
     }
 }

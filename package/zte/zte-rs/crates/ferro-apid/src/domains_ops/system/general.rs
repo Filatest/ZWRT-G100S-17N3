@@ -64,7 +64,7 @@ fn parse_meminfo_map(sysroot: Option<&Path>) -> BTreeMap<String, u64> {
     map
 }
 
-const CPUFREQ_SAFE_MAX_KHZ: u64 = 1_200_000;
+const CPUFREQ_DEFAULT_MAX_MHZ: u64 = 1200;
 const CPUFREQ_ALLOWED_GOVERNORS: [&str; 6] = [
     "performance",
     "schedutil",
@@ -103,7 +103,28 @@ fn read_cpufreq_sysfs(sysroot: Option<&Path>, leaf: &str) -> Option<String> {
     read_sys_str(&p_pol0)
 }
 
-fn read_cpufreq_snapshot(sysroot: Option<&Path>) -> CpufreqSnapshot {
+fn safe_max_khz_for_board(board: &BoardCapabilities, sysroot: Option<&Path>) -> u64 {
+    if board.arch == "x86_64" {
+        if let Some(khz) = read_cpufreq_sysfs(sysroot, "cpuinfo_max_freq")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            return khz;
+        }
+        if board.cpu_opp_max_mhz > 0 {
+            return (board.cpu_opp_max_mhz as u64).saturating_mul(1000);
+        }
+        return 6_000_000;
+    }
+    if board.cpu_opp_max_mhz > 0 {
+        (board.cpu_opp_max_mhz as u64).saturating_mul(1000)
+    } else {
+        CPUFREQ_DEFAULT_MAX_MHZ * 1000
+    }
+}
+
+fn read_cpufreq_snapshot_for_board(sysroot: Option<&Path>, board: &BoardCapabilities) -> CpufreqSnapshot {
+    let safe_max_khz = safe_max_khz_for_board(board, sysroot);
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/cpufreq"));
     let sec = uci
         .iter()
@@ -149,7 +170,7 @@ fn read_cpufreq_snapshot(sysroot: Option<&Path>) -> CpufreqSnapshot {
     if let Some(raw) = read_cpufreq_sysfs(sysroot, "scaling_available_frequencies") {
         for tok in raw.split_ascii_whitespace() {
             if let Ok(khz) = tok.parse::<u64>() {
-                if khz > 0 && khz <= CPUFREQ_SAFE_MAX_KHZ {
+                if khz > 0 && khz <= safe_max_khz {
                     available_freqs_khz.push(khz);
                 }
             }
@@ -163,7 +184,7 @@ fn read_cpufreq_snapshot(sysroot: Option<&Path>) -> CpufreqSnapshot {
         cur_freq_khz,
         min_freq_khz,
         max_freq_khz,
-        safe_max_khz: CPUFREQ_SAFE_MAX_KHZ,
+        safe_max_khz,
         available_governors,
         available_freqs_khz,
         saved_governor,
@@ -330,7 +351,7 @@ pub(super) fn redact_log_line(line: &str) -> String {
 }
 
 fn supports_panel_led(board: &BoardCapabilities) -> bool {
-    matches!(board.board_id.as_str(), "g100s-17n3" | "g100p-17n3-256m")
+    board.panel_led_supported
 }
 
 pub fn handle_system_general_get(
@@ -386,19 +407,18 @@ pub fn handle_system_general_get(
         .unwrap_or(0);
     let loadavg = read_sys_str(&resolve_in_sysroot(sysroot, "/proc/loadavg")).unwrap_or_default();
     let mem = parse_meminfo_map(sysroot);
-    let cpufreq = read_cpufreq_snapshot(sysroot);
+    let cpufreq = read_cpufreq_snapshot_for_board(sysroot, board);
+    let board_max_mhz = cpufreq.safe_max_khz / 1000;
     let cur_khz = cpufreq.cur_freq_khz;
-    let temp_mc = read_sys_str(&resolve_in_sysroot(
-        sysroot,
-        "/sys/class/thermal/thermal_zone0/temp",
-    ))
-    .and_then(|v| v.parse::<i64>().ok());
+    let temp_mc = crate::live_hw::read_soc_temp_millic_in(sysroot);
 
     let receipt = build_read_receipt(
         board,
         !sys_uci.is_empty() || !mem.is_empty(),
         HwProgrammed::NotApplicable,
-        "system hostname, timezone, NTP, uptime, memory, thermal & 1200 MHz CPU OPP ceiling",
+        format!(
+            "system hostname, timezone, NTP, uptime, memory, thermal & {board_max_mhz} MHz CPU OPP ceiling"
+        ),
     );
 
     let mut w = JsonWriter::with_capacity(1536);
@@ -437,7 +457,13 @@ pub fn handle_system_general_get(
     if let Some(kib) = layout.hw_reserved_kb {
         w.kv_u64("mem_hw_reserved_kib", kib);
     }
-    w.kv_u64("cpu_opp_max_mhz", 1200);
+    let opp_max_mhz = if board.cpu_opp_max_mhz > 0 {
+        board.cpu_opp_max_mhz as u64
+    } else {
+        cpufreq.safe_max_khz / 1000
+    };
+    w.kv_u64("cpu_opp_max_mhz", opp_max_mhz);
+    w.kv_u64("cpu_cores", board.cpu_cores as u64);
     match cur_khz {
         Some(k) => w.kv_u64("cpu_cur_mhz", k / 1000),
         None => w.kv_null("cpu_cur_mhz"),
@@ -475,10 +501,14 @@ fn handle_system_set_cpufreq(
 
     let live = is_live_openwrt_for_tx(tx_state_dir);
     let current = if live {
-        Some(read_cpufreq_snapshot(None))
+        Some(read_cpufreq_snapshot_for_board(None, board))
     } else {
         None
     };
+    let safe_max_khz = current
+        .as_ref()
+        .map(|c| c.safe_max_khz)
+        .unwrap_or_else(|| safe_max_khz_for_board(board, None));
 
     if let Some(ref cur) = current {
         if !cur.available_governors.is_empty()
@@ -501,7 +531,7 @@ fn handle_system_set_cpufreq(
         .unwrap_or(500_000);
     let max_khz = extract_json_u64_flex(body, "max_freq_khz")
         .or_else(|| current.as_ref().and_then(|c| c.max_freq_khz))
-        .unwrap_or(CPUFREQ_SAFE_MAX_KHZ);
+        .unwrap_or(safe_max_khz);
 
     if min_khz == 0 || max_khz == 0 {
         return HttpResponse::error_json(
@@ -511,11 +541,12 @@ fn handle_system_set_cpufreq(
             request_id,
         );
     }
-    if min_khz > CPUFREQ_SAFE_MAX_KHZ || max_khz > CPUFREQ_SAFE_MAX_KHZ {
+    if min_khz > safe_max_khz || max_khz > safe_max_khz {
+        let max_mhz = safe_max_khz / 1000;
         return HttpResponse::error_json(
             400,
             "VALIDATION_ERROR",
-            "frequency exceeds 1200 MHz (1200000 kHz) hardware OPP safety ceiling",
+            &format!("frequency exceeds {max_mhz} MHz ({safe_max_khz} kHz) hardware OPP safety ceiling"),
             request_id,
         );
     }
@@ -592,9 +623,9 @@ fn handle_system_set_cpufreq(
         }
         if live {
             crate::live_hw::invalidate_all_live_caches();
-            read_cpufreq_snapshot(None)
+            read_cpufreq_snapshot_for_board(None, board)
         } else {
-            read_cpufreq_snapshot(sysroot_opt)
+            read_cpufreq_snapshot_for_board(sysroot_opt, board)
         }
     } else {
         let path = tx_state_dir.join("cpufreq.tsv");
@@ -608,24 +639,30 @@ fn handle_system_set_cpufreq(
         if let Err(e) = save_tsv_map(&path, &map) {
             return HttpResponse::error_json(500, "INTERNAL_ERROR", &e, request_id);
         }
+        let avail_freqs = if board.soc_family == "zx279132" {
+            vec![250_000, 400_000, 500_000, 750_000, 900_000, 1_000_000, 1_100_000]
+        } else {
+            vec![500_000, 688_128, 900_000, 1_000_000, 1_100_000, 1_200_000]
+        };
         CpufreqSnapshot {
             governor: governor.clone(),
             cur_freq_khz: Some(max_khz),
             min_freq_khz: Some(min_khz),
             max_freq_khz: Some(max_khz),
-            safe_max_khz: CPUFREQ_SAFE_MAX_KHZ,
+            safe_max_khz,
             available_governors: vec![
                 "userspace".to_string(),
                 "performance".to_string(),
                 "schedutil".to_string(),
             ],
-            available_freqs_khz: vec![500_000, 688_128, 900_000, 1_000_000, 1_100_000, 1_200_000],
+            available_freqs_khz: avail_freqs,
             saved_governor: governor,
             saved_min_khz: Some(min_khz),
             saved_max_khz: Some(max_khz),
         }
     };
 
+    let board_max_mhz = after.safe_max_khz / 1000;
     let receipt = build_write_receipt(
         board,
         if live {
@@ -633,7 +670,7 @@ fn handle_system_set_cpufreq(
         } else {
             HwProgrammed::NotApplicable
         },
-        "CPU governor and 1200 MHz OPP ceiling policy applied",
+        format!("CPU governor and {board_max_mhz} MHz OPP ceiling policy applied"),
     );
     let mut w = JsonWriter::with_capacity(768);
     w.begin_obj();

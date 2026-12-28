@@ -20,6 +20,9 @@ pub const STATUS_PROBE_TIMEOUT_MS: u64 = 3_000;
 pub const TUNNEL_ALERT_FILE: &str = "/var/run/ferro/tunnel-alert.json";
 pub const RESOLVED_ALERT_TTL_SECS: u64 = 45;
 const DEBUGFS_IPSEC_STATS: &str = "/sys/kernel/debug/zx279133-ipsec/stats";
+const PROC_CRYPTO_PATH: &str = "/proc/crypto";
+const TAURUS_PE0_STATS: &str = "/sys/kernel/rtl9617c_pe/pe0/stats";
+const TAURUS_PE1_STATS: &str = "/sys/kernel/rtl9617c_pe/pe1/stats";
 
 pub fn unix_now_sec() -> u64 {
     SystemTime::now()
@@ -28,7 +31,8 @@ pub fn unix_now_sec() -> u64 {
         .unwrap_or(0)
 }
 
-/// Hardware AES-GCM statistics parsed directly from `/sys/kernel/debug/zx279133-ipsec/stats`.
+/// Hardware AES-GCM statistics parsed directly from `/sys/kernel/debug/zx279133-ipsec/stats`,
+/// Realtek Taurus PE offload (`/sys/kernel/rtl9617c_pe/pe*/stats`), or `/proc/crypto` (ARMv8-CE / AES-NI).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwIpsecStats {
     pub hw_enabled: bool,
@@ -36,6 +40,191 @@ pub struct HwIpsecStats {
     pub hw_bytes: u64,
     pub hw_errors: u64,
     pub hw_fallbacks: u64,
+}
+
+/// Detect active IPsec crypto accelerator backend without touching missing ZTE devices.
+pub fn detect_crypto_backend(root: &Path) -> &'static str {
+    if resolve_root(root, "/dev/zx279133-sec").exists()
+        || resolve_root(root, DEBUGFS_IPSEC_STATS).exists()
+    {
+        return "zte_bttl_sec";
+    }
+    for rel in [TAURUS_PE0_STATS, TAURUS_PE1_STATS] {
+        if let Ok(text) = fs::read_to_string(resolve_root(root, rel)) {
+            let (owned, armed, _, _) = parse_taurus_pe_crypto_stats(&text);
+            if owned || armed {
+                return "rtl9617c_pe_ipsec";
+            }
+        }
+    }
+    if let Ok(crypto) = fs::read_to_string(resolve_root(root, PROC_CRYPTO_PATH)) {
+        let b = detect_proc_crypto_backend(&crypto);
+        if b != "software" {
+            return b;
+        }
+        if has_armv8_ce_crypto(&crypto) {
+            return "armv8_ce";
+        }
+    }
+    if detect_aes_ni_in(root) {
+        return "aes_ni";
+    }
+    "software"
+}
+
+/// Return true when `/proc/crypto` advertises Linux ARMv8 Crypto Extensions (AES/GCM/GHASH CE).
+pub fn has_armv8_ce_crypto(proc_crypto: &str) -> bool {
+    proc_crypto.lines().any(|line| {
+        let l = line.trim();
+        (l.starts_with("driver") || l.starts_with("name"))
+            && (l.contains("aes-ce")
+                || l.contains("ghash-ce")
+                || l.contains("gcm-aes-ce")
+                || l.contains("sha256-ce"))
+    })
+}
+
+/// Parse `/sys/kernel/rtl9617c_pe/pe{0,1}/stats` for PE IPsec offload counters.
+pub fn parse_taurus_pe_crypto_stats(text: &str) -> (bool, bool, u64, u64) {
+    let mut owned = false;
+    let mut armed = false;
+    let mut ops = 0u64;
+    let mut errs = 0u64;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "crypto_owned" => owned = v.trim() == "1",
+                "crypto_armed" => armed = v.trim() == "1",
+                "crypto_ops" => ops = v.trim().parse::<u64>().unwrap_or(0),
+                "crypto_errs" => errs = v.trim().parse::<u64>().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    (owned, armed, ops, errs)
+}
+
+/// Detect active kernel AES-GCM IPsec crypto backend from `/proc/crypto`.
+///
+/// On MediaTek Filogic (MT7988A / Banana Pi BPI-R4), ARMv8 Crypto Extensions (`armv8_ce`)
+/// are strictly preferred by default over upstream `safexcel` (EIP-197) due to known
+/// Linux 6.12 stability regressions in `crypto_hw_safexcel`.
+pub fn detect_proc_crypto_backend(proc_crypto: &str) -> &'static str {
+    let mut has_armv8_ce = false;
+    let mut has_aes_ni = false;
+    let mut has_safexcel = false;
+
+    let mut cur_name = String::new();
+    let mut cur_driver = String::new();
+    let mut cur_passed = true;
+
+    let flush = |name: &str,
+                 driver: &str,
+                 passed: bool,
+                 ce: &mut bool,
+                 ni: &mut bool,
+                 sfx: &mut bool| {
+        if !passed || name.is_empty() || driver.is_empty() {
+            return;
+        }
+        let relevant = matches!(
+            name,
+            "rfc4106(gcm(aes))" | "gcm(aes)" | "aes" | "ghash" | "ctr(aes)"
+        );
+        if !relevant {
+            return;
+        }
+        let d = driver.to_ascii_lowercase();
+        if d.contains("aes-ce") || d.contains("aes_ce") || d.contains("ghash-ce") || d.contains("gcm-aes-ce") {
+            *ce = true;
+        }
+        if d.contains("aesni") || d.contains("gcm-aes-aesni") {
+            *ni = true;
+        }
+        if d.contains("safexcel") {
+            *sfx = true;
+        }
+    };
+
+    for raw in proc_crypto.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            flush(
+                &cur_name,
+                &cur_driver,
+                cur_passed,
+                &mut has_armv8_ce,
+                &mut has_aes_ni,
+                &mut has_safexcel,
+            );
+            cur_name.clear();
+            cur_driver.clear();
+            cur_passed = true;
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            match key {
+                "name" => cur_name = val.to_string(),
+                "driver" => cur_driver = val.to_string(),
+                "selftest" => cur_passed = val.eq_ignore_ascii_case("passed"),
+                _ => {}
+            }
+        }
+    }
+    flush(
+        &cur_name,
+        &cur_driver,
+        cur_passed,
+        &mut has_armv8_ce,
+        &mut has_aes_ni,
+        &mut has_safexcel,
+    );
+
+    if has_armv8_ce {
+        "armv8_ce"
+    } else if has_aes_ni {
+        "aes_ni"
+    } else if has_safexcel {
+        "mtk_eip197"
+    } else {
+        "software"
+    }
+}
+
+/// Extract total `(packets, bytes)` from `swanctl --list-sas` `in ...` / `out ...` counters.
+/// Handles both `in <spi>, 1048576 bytes, 1024 packets, ...` and `1048576 bytes_i (1024 pkts, ...)`.
+pub fn parse_swanctl_sa_counters(text: &str) -> (u64, u64) {
+    let mut pkts = 0u64;
+    let mut bytes = 0u64;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if !(line.starts_with("in ") || line.starts_with("out ")) {
+            continue;
+        }
+        let toks: Vec<&str> = line.split_ascii_whitespace().collect();
+        for w in toks.windows(2) {
+            let num_s = w[0].trim_matches(|c: char| !c.is_ascii_digit());
+            let unit = w[1].trim_matches(|c: char| c == ',' || c == ')' || c == '(');
+            if unit == "bytes" || unit == "bytes_i" || unit == "bytes_o" {
+                if let Ok(b) = num_s.parse::<u64>() {
+                    bytes = bytes.saturating_add(b);
+                }
+            } else if matches!(unit, "packets" | "pkts" | "packets_i" | "packets_o") {
+                if let Ok(p) = num_s.parse::<u64>() {
+                    pkts = pkts.saturating_add(p);
+                }
+            }
+        }
+    }
+    (pkts, bytes)
+}
+
+/// Alias for `parse_swanctl_sa_counters` used by Taurus/ARMv8-CE callers.
+pub fn parse_swanctl_esp_counters(text: &str) -> (u64, u64) {
+    parse_swanctl_sa_counters(text)
 }
 
 /// Parse `/sys/kernel/debug/zx279133-ipsec/stats` for `aes_gcm_hw` and `rfc4106(gcm(aes))`.
@@ -549,6 +738,32 @@ fn rule_file_status(path: &Path) -> (bool, u64) {
     }
 }
 
+/// Detect x86_64 AES-NI hardware acceleration from `/proc/cpuinfo` (`flags` contains `aes`)
+/// or `/proc/crypto` (`aesni` / `aes-aesni`).
+pub fn detect_aes_ni_in(root: &Path) -> bool {
+    if let Ok(cpuinfo) = fs::read_to_string(resolve_root(root, "/proc/cpuinfo")) {
+        for line in cpuinfo.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim() == "flags" && v.split_ascii_whitespace().any(|tok| tok == "aes") {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Ok(crypto) = fs::read_to_string(resolve_root(root, "/proc/crypto")) {
+        for line in crypto.lines() {
+            let t = line.trim();
+            if let Some((_, val)) = t.split_once(':') {
+                let v = val.trim();
+                if v.contains("aesni") || v.contains("aes-aesni") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Collect full IPsec gateway telemetry and configuration status as `JsonValue` using bounded `3s`
 /// probes (`nft -t` terse, `swanctl --list-sas`, `ip -o addr show dev xfrm0`) and direct debugfs read.
 pub fn status_json_with(root: &Path, runner: &dyn CmdRunner) -> Result<JsonValue, String> {
@@ -556,8 +771,26 @@ pub fn status_json_with(root: &Path, runner: &dyn CmdRunner) -> Result<JsonValue
         || resolve_root(root, "/usr/sbin/ipsec-gw-ctl").exists();
     let enabled = resolve_root(root, "/etc/ipsec-gw/enabled").exists();
 
-    let stats_text = fs::read_to_string(resolve_root(root, DEBUGFS_IPSEC_STATS)).unwrap_or_default();
-    let hw = parse_zx279133_ipsec_stats(&stats_text);
+    let stats_text = fs::read_to_string(resolve_root(root, DEBUGFS_IPSEC_STATS)).ok();
+    let (mut hw, crypto_backend) = match stats_text {
+        Some(ref txt) => (parse_zx279133_ipsec_stats(txt), "bttl_sec"),
+        None => {
+            let detected = detect_crypto_backend(root);
+            let backend = if detected == "zte_bttl_sec" {
+                "bttl_sec"
+            } else {
+                detected
+            };
+            let hw = HwIpsecStats {
+                hw_enabled: matches!(
+                    backend,
+                    "armv8_ce" | "aes_ni" | "mtk_eip197" | "rtl9617c_pe_ipsec"
+                ),
+                ..Default::default()
+            };
+            (hw, backend)
+        }
+    };
 
     let sas_text = runner
         .run("swanctl", &["--list-sas"], STATUS_PROBE_TIMEOUT_MS)
@@ -565,6 +798,23 @@ pub fn status_json_with(root: &Path, runner: &dyn CmdRunner) -> Result<JsonValue
         .filter(|o| o.code == 0)
         .map(|o| o.stdout)
         .unwrap_or_default();
+
+    if crypto_backend == "rtl9617c_pe_ipsec" {
+        for rel in [TAURUS_PE0_STATS, TAURUS_PE1_STATS] {
+            if let Ok(text) = fs::read_to_string(resolve_root(root, rel)) {
+                let (owned, armed, ops, errs) = parse_taurus_pe_crypto_stats(&text);
+                if owned || armed {
+                    hw.hw_enabled = true;
+                    hw.hw_packets = hw.hw_packets.saturating_add(ops);
+                    hw.hw_errors = hw.hw_errors.saturating_add(errs);
+                }
+            }
+        }
+    } else if crypto_backend != "bttl_sec" && hw.hw_enabled && hw.hw_packets == 0 {
+        let (sa_pkts, sa_bytes) = parse_swanctl_sa_counters(&sas_text);
+        hw.hw_packets = sa_pkts;
+        hw.hw_bytes = sa_bytes;
+    }
     // Always use `-t` (--terse) to avoid dumping ~11,000 GeoIP CIDRs (~200+ KiB) per status poll!
     let nft_text = runner
         .run(
@@ -645,6 +895,10 @@ pub fn status_json_with(root: &Path, runner: &dyn CmdRunner) -> Result<JsonValue
         ("xfrm0_v4".to_string(), JsonValue::Str(xfrm0_v4)),
         ("xfrm0_v6".to_string(), JsonValue::Str(xfrm0_v6)),
         ("hw_enabled".to_string(), JsonValue::Bool(hw.hw_enabled)),
+        (
+            "crypto_backend".to_string(),
+            JsonValue::Str(crypto_backend.to_string()),
+        ),
         ("hw_packets".to_string(), JsonValue::Uint(hw.hw_packets)),
         ("hw_bytes".to_string(), JsonValue::Uint(hw.hw_bytes)),
         ("hw_errors".to_string(), JsonValue::Uint(hw.hw_errors)),
@@ -757,4 +1011,106 @@ pub fn format_status_text(val: &JsonValue) -> String {
         "ROUTED_PACKETS={routed_pkts} ROUTED_BYTES={routed_bytes}\n"
     ));
     out
+}
+
+#[cfg(test)]
+mod bpi_r4_crypto_tests {
+    use super::*;
+    use crate::sys::OfflineSysrootRunner;
+
+    #[test]
+    fn prefers_armv8_ce_over_safexcel_on_bpi_r4_without_zx279133_debugfs() {
+        // Even if safexcel is present, ARMv8-CE must be selected as default on MT7988A.
+        let proc_crypto = "\
+name         : rfc4106(gcm(aes))
+driver       : rfc4106(gcm-aes-ce)
+module       : kernel
+priority     : 300
+selftest     : passed
+
+name         : rfc4106(gcm(aes))
+driver       : safexcel-authenc-gcm-aes
+module       : crypto_safexcel
+priority     : 300
+selftest     : passed
+";
+        assert_eq!(detect_proc_crypto_backend(proc_crypto), "armv8_ce");
+
+        // Pure ARMv8-CE (safexcel disabled, our BPI-R4 defconfig default)
+        let ce_only = "\
+name         : gcm(aes)
+driver       : gcm-aes-ce
+selftest     : passed
+";
+        assert_eq!(detect_proc_crypto_backend(ce_only), "armv8_ce");
+        assert_eq!(detect_proc_crypto_backend(""), "software");
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_ipsec_bpi_r4_ce_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc")).unwrap();
+        fs::create_dir_all(dir.join("tmp")).unwrap();
+        fs::write(dir.join("proc/crypto"), ce_only).unwrap();
+        fs::write(
+            dir.join("tmp/ipsec-gw-sas.txt"),
+            "gw: #1, ESTABLISHED, IKEv2\n\
+             gw-child: #2, INSTALLED, TUNNEL, ESP:AES_GCM_16_256\n\
+             in  c1111111, 204800 bytes, 200 packets, 1s ago\n\
+             out c2222222, 102400 bytes, 100 packets, 1s ago\n",
+        )
+        .unwrap();
+
+        let runner = OfflineSysrootRunner::new(&dir);
+        let st = status_json_with(&dir, &runner).expect("status_json_with must succeed");
+        assert_eq!(st.get_bool("hw_enabled"), Some(true));
+        assert_eq!(st.get_str("crypto_backend"), Some("armv8_ce"));
+        assert_eq!(st.get_u64("hw_packets"), Some(300));
+        assert_eq!(st.get_u64("hw_bytes"), Some(307_200));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod x86_aes_ni_tests {
+    use super::*;
+
+    struct DummyRunner;
+    impl CmdRunner for DummyRunner {
+        fn run(&self, _prog: &str, _args: &[&str], _timeout_ms: u64) -> Result<crate::sys::CmdOutput, String> {
+            Ok(crate::sys::CmdOutput {
+                code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn detects_x86_64_aes_ni_when_bttl_sec_debugfs_is_absent() {
+        let dir = std::env::temp_dir().join(format!("ferro_ipsec_aesni_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc")).unwrap();
+
+        // No cpuinfo / no crypto -> software
+        assert!(!detect_aes_ni_in(&dir));
+        let sw = status_json_with(&dir, &DummyRunner).unwrap();
+        assert_eq!(sw.get_bool("hw_enabled"), Some(false));
+        assert_eq!(sw.get_str("crypto_backend"), Some("software"));
+
+        // x86_64 CPU with AES-NI flag -> aes_ni
+        fs::write(
+            dir.join("proc/cpuinfo"),
+            "processor\t: 0\nflags\t\t: fpu sse4_2 aes avx2\n",
+        )
+        .unwrap();
+        assert!(detect_aes_ni_in(&dir));
+        let hw = status_json_with(&dir, &DummyRunner).unwrap();
+        assert_eq!(hw.get_bool("hw_enabled"), Some(true));
+        assert_eq!(hw.get_str("crypto_backend"), Some("aes_ni"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

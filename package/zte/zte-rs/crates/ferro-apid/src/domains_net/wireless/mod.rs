@@ -28,8 +28,8 @@ use super::shared::{
 
 use self::mlo::{handle_live_set_mlo_response, handle_sysroot_set_mlo_tx, parse_set_mlo_params};
 use self::radios::{
-    apply_wireless_mru_sync, apply_wireless_radios_tx, check_mlo_radio_patch_conflicts,
-    parse_and_validate_radio_patches, validate_mlo_unified_constraints, ParsedRadioPatch,
+    apply_wireless_mru_sync, check_mlo_radio_patch_conflicts,
+    parse_and_validate_radio_patches_for_board, validate_mlo_unified_constraints, ParsedRadioPatch,
 };
 use self::roaming::apply_wireless_roaming_tx;
 use self::ssids::apply_wireless_ssids_tx;
@@ -79,6 +79,15 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
     if domain == "mesh" {
         return crate::zmesh::handle_wireless_mesh_post(req, sysroot, tx_state_dir, board, request_id);
     }
+    if !board.has_wifi {
+        return HttpResponse::error_json_reason(
+            409,
+            "BOARD_CAPABILITY_UNSUPPORTED",
+            "当前板型为纯有线机型（无无线硬件），不支持无线配置操作",
+            request_id,
+            "wired_only_board_no_wifi",
+        );
+    }
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     let action = extract_json_string(body, "action").unwrap_or_else(|| "save".to_string());
     let live = sysroot.is_none() && is_live_openwrt_host(tx_state_dir);
@@ -90,6 +99,30 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
 
     // Unified synchronous `set_mlo` entry: strict validation, zero UCI pre-mutation, delegates to `zte-wifi7` under Class A tx.
     if matches!(domain, "radios" | "ssids") && action == "set_mlo" {
+        if !board.has_wifi {
+            return HttpResponse::error_json(
+                409,
+                "BOARD_CAPABILITY_UNSUPPORTED",
+                "当前主板无无线射频模块，不支持 MLO 配置",
+                request_id,
+            );
+        }
+        if !board.wifi_mlo_supported {
+            return HttpResponse::error_json(
+                400,
+                if board.is_realtek_taurus() {
+                    "UNSUPPORTED"
+                } else {
+                    "VALIDATION_ERROR"
+                },
+                if board.is_realtek_taurus() {
+                    "当前主板采用 Wi-Fi 6 (rtw89) 射频，不支持 Wi-Fi 7 MLO"
+                } else {
+                    "当前硬件（Wi-Fi 6）不支持 Wi-Fi 7 MLO"
+                },
+                request_id,
+            );
+        }
         let (en, stdin_json) = match parse_set_mlo_params(body) {
             Ok(v) => v,
             Err(msg) => {
@@ -126,7 +159,28 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
     }
 
     // Strict validation per wireless domain — `set_mru` uses Class B sync bundle (zero 90s banner).
+    let mru_supported = radios::effective_mru_supported(board, sysroot);
     if matches!(domain, "radios" | "ssids") && action == "set_mru" {
+        if !board.has_wifi {
+            return HttpResponse::error_json(
+                409,
+                "BOARD_CAPABILITY_UNSUPPORTED",
+                "当前主板无无线射频模块，不支持 MRU 配置",
+                request_id,
+            );
+        }
+        if !mru_supported {
+            return HttpResponse::error_json(
+                400,
+                "UNSUPPORTED",
+                if board.is_realtek_taurus() {
+                    "当前主板采用 Wi-Fi 6 (rtw89) 射频，不支持 MT7996E Wi-Fi 7 MRU"
+                } else {
+                    "当前无线驱动不支持 MT7993/MT7996 前导码打孔 (MRU) 控制"
+                },
+                request_id,
+            );
+        }
         let Some(en) = extract_json_bool(body, "enabled")
             .or_else(|| extract_json_bool(body, "mru"))
         else {
@@ -190,9 +244,21 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
     // Validate radio channels & atomic MLO unified payloads BEFORE staging TSV/UCI
     let mut validated_radio_patches: Vec<ParsedRadioPatch> = Vec::new();
     if domain == "radios" && !matches!(action.as_str(), "set_mlo" | "reload") {
+        if action == "save_mlo_unified" && !board.wifi_mlo_supported {
+            return HttpResponse::error_json(
+                400,
+                "VALIDATION_ERROR",
+                "当前硬件（Wi-Fi 6）不支持 Wi-Fi 7 MLO 统一保存",
+                request_id,
+            );
+        }
         let existing_uci = (live || has_sysroot_wireless)
             .then(|| parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless")));
-        match parse_and_validate_radio_patches(body, existing_uci.as_deref()) {
+        match parse_and_validate_radio_patches_for_board(
+            body,
+            existing_uci.as_deref(),
+            board.wifi_mlo_supported,
+        ) {
             Ok(patches) => validated_radio_patches = patches,
             Err((status, code, msg)) => {
                 return HttpResponse::error_json(status, code, &msg, request_id);
@@ -318,7 +384,13 @@ pub(crate) fn handle_wireless_state_post_with_sysroot(
     };
     if run_tx {
         let res = match domain {
-            "radios" => apply_wireless_radios_tx(body, sysroot, live),
+            "radios" => radios::apply_wireless_radios_tx_with_mru(
+                body,
+                sysroot,
+                live,
+                board.wifi_mlo_supported,
+                mru_supported,
+            ),
             "ssids" => apply_wireless_ssids_tx(body, &action, sysroot, live),
             "roaming" => apply_wireless_roaming_tx(body, sysroot, live),
             _ => Ok((false, None)),

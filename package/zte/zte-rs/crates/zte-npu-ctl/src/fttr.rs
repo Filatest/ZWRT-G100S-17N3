@@ -55,12 +55,13 @@ fn acquire_olt_owner_flock(root: Option<&Path>) -> Result<FileLock, OltOwnership
 const LEGACY_FTTRD_LOCK_DIR: &str = "/var/lock/zte-fttr.lock";
 const LEGACY_ZWRT_OLT_LOCK_DIR: &str = "/var/lock/zwrt-olt.lock";
 
-/// Recognized FerroOS 4.0 G100 board identifiers.
+/// Recognized FerroOS ZX279133 FTTR board identifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FttrBoardId {
     G100s17n3,
     G100p17n3_256m,
     G100p17n6,
+    G7715v5,
     Unknown(String),
 }
 
@@ -70,6 +71,7 @@ impl FttrBoardId {
             Self::G100s17n3 => "g100s-17n3",
             Self::G100p17n3_256m => "g100p-17n3-256m",
             Self::G100p17n6 => "g100p-17n6",
+            Self::G7715v5 => "g7715v5",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -82,6 +84,8 @@ impl FttrBoardId {
             Self::G100p17n3_256m
         } else if lower.contains("g100s-17n3") {
             Self::G100s17n3
+        } else if lower.contains("g7715v5") {
+            Self::G7715v5
         } else {
             Self::Unknown(compat.trim().to_string())
         }
@@ -203,6 +207,7 @@ impl FttrCapabilityMatrix {
             FttrBoardId::G100s17n3 => Self::build_17n3(FttrBoardId::G100s17n3, 14, true),
             FttrBoardId::G100p17n3_256m => Self::build_17n3(FttrBoardId::G100p17n3_256m, 10, true),
             FttrBoardId::G100p17n6 => Self::build_17n3(FttrBoardId::G100p17n6, 11, true),
+            FttrBoardId::G7715v5 => Self::build_17n3(FttrBoardId::G7715v5, 115, true),
             FttrBoardId::Unknown(name) => Self {
                 board_id: FttrBoardId::Unknown(name),
                 board_vid: None,
@@ -382,6 +387,7 @@ pub fn probe_fttr_capabilities_with(fs_ops: &dyn TopologyFs) -> FttrCapabilityMa
             FttrCapabilityMatrix::build_17n3(FttrBoardId::G100p17n3_256m, 10, dt_fttr)
         }
         FttrBoardId::G100p17n6 => FttrCapabilityMatrix::build_17n3(FttrBoardId::G100p17n6, 11, dt_fttr),
+        FttrBoardId::G7715v5 => FttrCapabilityMatrix::build_17n3(FttrBoardId::G7715v5, 115, dt_fttr),
         FttrBoardId::Unknown(other) => FttrCapabilityMatrix::for_board(FttrBoardId::Unknown(other)),
     }
 }

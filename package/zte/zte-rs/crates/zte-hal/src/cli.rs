@@ -25,6 +25,8 @@ fn write_board_json(w: &mut JsonWriter, b: &BoardProfile) {
     w.kv_u64("ram_mb", b.ram_mb as u64);
     w.kv_bool("has_usb2", b.has_usb2);
     w.kv_bool("has_usb3", b.has_usb3);
+    w.kv_bool("has_wifi", b.has_wifi());
+    w.kv_bool("has_pon", b.has_pon());
     w.kv_bool("has_fttr_miniolt", b.has_fttr_miniolt());
 
     w.key_obj("flash");

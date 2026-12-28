@@ -849,11 +849,7 @@ impl OmcRuntime {
             }
         }
 
-        let mut ev = epoll_event {
-            events: EPOLLIN,
-            pad: 0,
-            data: self.igmp_fd as u64,
-        };
+        let mut ev = epoll_event::new(EPOLLIN, self.igmp_fd as u64);
         if unsafe { libc_ffi::epoll_ctl(self.ep_fd, EPOLL_CTL_ADD, self.igmp_fd, &mut ev) } < 0 {
             return Err("epoll_ctl(igmp_fd) failed".to_string());
         }
@@ -938,11 +934,7 @@ impl OmcRuntime {
             }
         }
 
-        let mut ev = epoll_event {
-            events: EPOLLIN,
-            pad: 0,
-            data: self.mld_fd as u64,
-        };
+        let mut ev = epoll_event::new(EPOLLIN, self.mld_fd as u64);
         unsafe {
             libc_ffi::epoll_ctl(self.ep_fd, EPOLL_CTL_ADD, self.mld_fd, &mut ev);
         }

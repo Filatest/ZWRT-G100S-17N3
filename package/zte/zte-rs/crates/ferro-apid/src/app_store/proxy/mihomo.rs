@@ -5,7 +5,7 @@ use super::{
     control_proxy_engine_locked, ensure_mihomo_init_script, ensure_proxy_config_nonempty,
     first_existing_path, gunzip_file_bounded, load_proxy_meta, lock_proxy_ctl,
     proxy_engine_defaults, random_hex_token, resolve_path, run_capture_clean, scan_proc_for_names,
-    verify_elf64_aarch64, ProxyEngineMeta, TempPathGuard, MAX_MIHOMO_BIN_BYTES,
+    verify_elf64_native, ProxyEngineMeta, TempPathGuard, MAX_MIHOMO_BIN_BYTES,
 };
 use crate::http::{HttpRequest, HttpResponse, MAX_BODY_BYTES};
 use crate::live_hw::fs_avail_bytes;
@@ -66,7 +66,7 @@ pub(super) fn install_file(
     let size = if header.starts_with(&[0x1f, 0x8b]) {
         gunzip_file_bounded(src, &stage.0, limit as usize, 30_000)?
     } else {
-        verify_elf64_aarch64(&header)?;
+        verify_elf64_native(&header)?;
         let mut input = File::open(src).map_err(|e| e.to_string())?;
         if input.metadata().map_err(|e| e.to_string())?.len() > limit {
             return Err("内核超过 80 MiB 或可用闪存空间不足".into());
@@ -82,7 +82,7 @@ pub(super) fn install_file(
     if size < MIN_BIN || size as u64 > limit {
         return Err("Mihomo 内核大小异常".into());
     }
-    verify_elf64_aarch64(&read_header(&stage.0)?)?;
+    verify_elf64_native(&read_header(&stage.0)?)?;
     fs::set_permissions(&stage.0, fs::Permissions::from_mode(0o755))
         .and_then(|_| File::open(&stage.0)?.sync_all())
         .map_err(|e| format!("保存 Mihomo 内核失败：{e}"))?;

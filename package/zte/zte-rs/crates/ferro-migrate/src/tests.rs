@@ -1323,3 +1323,1187 @@ fn v602_wifi_cleanup_scrubs_legacy_s13_params_preserves_custom_and_syncs_mlo_bac
     run_phase(root.path(), Phase::Main).unwrap();
     assert_eq!(root.uci("wireless").get("zte_wifi7_mlo", "dtim_period"), Some("1"));
 }
+
+#[test]
+fn zx279132_g7615_and_g7615a_migration_respects_1100mhz_syzygy_and_wifi6_isolation() {
+    for compat in ["zte,g7615", "zte,g7615a"] {
+        let root = TestRoot::new(&format!("zx279132-{}", compat.replace(',', "_")));
+        root.write_bytes(
+            "/proc/device-tree/compatible",
+            format!("{compat}\0zte,zx279132\0").as_bytes(),
+        );
+        root.write("/tmp/sysinfo/board_name", &format!("{compat}\n"));
+        root.write(
+            "/proc/mtd",
+            "dev:    size   erasesize  name\n\
+             mtd0: 00100000 00020000 \"u-boot\"\n\
+             mtd4: 00c00000 00020000 \"kernel\"\n\
+             mtd6: 06800000 00020000 \"rootfs\"\n\
+             mtd7: 07d00000 00020000 \"rootfs_data\"\n",
+        );
+        root.write("/proc/meminfo", "MemTotal: 400000 kB\nCmaTotal: 8192 kB\n");
+        root.write("/etc/zwrt_version", "6.1.1\n");
+        root.write(
+            "/etc/config/system",
+            "config system\n\toption hostname 'FerroOS'\n\toption timezone 'UTC'\n",
+        );
+        root.write(
+            "/etc/config/cpufreq",
+            "config cpufreq\n\toption governor 'schedutil'\n\toption maxfreq '1200000'\n",
+        );
+        root.write(
+            "/etc/config/dhcp",
+            "config dnsmasq\n\toption filter_aaaa '1'\n",
+        );
+        root.write(
+            "/etc/config/network",
+            "config device\n\toption name 'br-lan'\n\toption type 'bridge'\n\n\
+             config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n",
+        );
+        root.write(
+            "/etc/apk/repositories.d/distfeeds.list",
+            "https://downloads.openwrt.org/releases/25.12/targets/zte/zx279133/packages/packages.adb\n",
+        );
+        root.write("/etc/modules.d/mt7996e", "mt7996e\n");
+        root.add_init_service("zram", 15, true);
+        root.mkdir("/sys/class/ieee80211/phy0");
+        root.write(
+            "/etc/config/wireless",
+            "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'HE20'\n\n\
+             config wifi-device 'radio1'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'HE80'\n\n\
+             config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption ssid 'OpenWrt'\n\toption encryption 'none'\n\toption disabled '1'\n\n\
+             config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption mode 'ap'\n\toption ssid 'OpenWrt'\n\toption encryption 'none'\n\toption disabled '1'\n",
+        );
+
+        // preinit-mru must be a strict no-op on MT7916 Wi-Fi 6 boards
+        assert!(!preinit_mru(root.path()).unwrap());
+        assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+
+        run_phase(root.path(), Phase::Early).unwrap();
+        assert_eq!(
+            root.uci("system").get("@system[0]", "compat_version"),
+            Some("1.0")
+        );
+
+        let rep = run_phase(root.path(), Phase::Main).unwrap();
+        assert_eq!(rep.end_schema, CURRENT_SCHEMA);
+
+        // S04: ZRAM + timezone + filter_aaaa=0
+        let sys = root.uci("system");
+        assert_eq!(sys.get("@system[0]", "timezone"), Some("CST-8"));
+        assert_eq!(sys.get("@system[0]", "zram_enabled"), Some("1"));
+        assert_eq!(sys.get("@system[0]", "zram_size_mb"), Some("192"));
+        assert_eq!(root.uci("dhcp").get("@dnsmasq[0]", "filter_aaaa"), Some("0"));
+
+        // S06: ZX279132 1100 MHz safe ceiling + 500 MHz minfreq (clamps 1200000 -> 1100000)
+        let cf = root.uci("cpufreq");
+        assert_eq!(cf.get("@cpufreq[0]", "governor"), Some("performance"));
+        assert_eq!(cf.get("@cpufreq[0]", "minfreq"), Some("500000"));
+        assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some("1100000"));
+
+        // R4: distfeeds silenced, but NO g100s-kmods.list created
+        assert!(root
+            .read("/etc/apk/repositories.d/distfeeds.list")
+            .starts_with("# https://"));
+        assert!(!root.join("/etc/apk/repositories.d/g100s-kmods.list").exists());
+
+        // R5: /etc/ferro kept across sysupgrade
+        assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+
+        // Wi-Fi 6 isolation: mt7996e untouched, HE80 never forced to EHT160, country=CN seeded
+        assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+        let w = root.uci("wireless");
+        assert_eq!(w.get("radio1", "htmode"), Some("HE80"));
+        assert_eq!(w.get("radio1", "country"), Some("CN"));
+        assert_eq!(w.get("default_radio1", "ssid"), Some("ZWRT"));
+        assert_eq!(w.get("default_radio1", "disabled"), Some("0"));
+        // R1: NO zx201_conduit section added
+        assert!(root.uci("network").section_by_name("zx201_conduit").is_none());
+    }
+}
+
+#[test]
+fn suite_g7715v5_fresh_ath12k_fttr_217m_ubi_idempotent() {
+    const MTD_G7715V5: &str = "\
+dev:    size   erasesize  name
+mtd0: 00300000 00020000 \"u-boot\"
+mtd6: 01000000 00020000 \"kernel\"
+mtd7: 0d900000 00020000 \"ubi\"
+";
+    let root = TestRoot::new("g7715v5-fresh");
+    // 512M RAM with 96M CMA -> ~343 MiB usable non-CMA RAM
+    root.setup_board("zte,g7715v5", MTD_G7715V5, 449_536, 98_304, "6.1.1");
+    root.setup_factory_mac("34:97:f6:aa:bb:cc");
+    root.setup_fresh_base_configs();
+
+    // DT nodes for G7715V5: ZX279201 companion LAN + FTTR + ath12k PHY (NO mt7996e!)
+    root.write_bytes(
+        "/proc/device-tree/soc/ethernet@19000000/zte,companion-lan",
+        &[0, 0, 0, 1],
+    );
+    root.write_bytes(
+        "/proc/device-tree/soc/ethernet@19000000/zte,companion-fttr",
+        b"",
+    );
+    root.write_bytes(
+        "/proc/device-tree/soc/ethernet@19000000/label",
+        b"eth0\0",
+    );
+    root.mkdir("/sys/class/ieee80211/phy0");
+    root.write(
+        "/etc/board.json",
+        r#"{
+  "model": { "id": "zte,g7715v5" },
+  "network": {
+    "lan": { "ports": ["lan1", "lan2", "lan3", "lan4"] },
+    "wan": { "device": "pon" },
+    "zx201_conduit": { "device": "eth0", "protocol": "none" }
+  },
+  "wlan": {
+    "phy0": {
+      "path": "pci0000:00/0000:00:00.0/0000:01:00.0",
+      "info": {
+        "bands": {
+          "2G": { "modes": ["EHT20", "EHT40"] },
+          "5G": { "modes": ["EHT80", "EHT160"] }
+        }
+      }
+    }
+  }
+}
+"#,
+    );
+    root.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\
+         \toption type 'mac80211'\n\
+         \toption path 'pci0000:00/0000:00:00.0/0000:01:00.0'\n\
+         \toption band '2g'\n\
+         \toption channel '6'\n\
+         \toption htmode 'EHT20'\n\n\
+         config wifi-iface 'default_radio0'\n\
+         \toption device 'radio0'\n\
+         \toption network 'lan'\n\
+         \toption mode 'ap'\n\
+         \toption ssid 'OpenWrt'\n\
+         \toption encryption 'none'\n\
+         \toption disabled '1'\n\n\
+         config wifi-device 'radio1'\n\
+         \toption type 'mac80211'\n\
+         \toption path 'pci0000:00/0000:00:00.0/0000:01:00.0'\n\
+         \toption band '5g'\n\
+         \toption channel '36'\n\
+         \toption htmode 'EHT80'\n\n\
+         config wifi-iface 'default_radio1'\n\
+         \toption device 'radio1'\n\
+         \toption network 'lan'\n\
+         \toption mode 'ap'\n\
+         \toption ssid 'OpenWrt'\n\
+         \toption encryption 'none'\n\
+         \toption disabled '1'\n",
+    );
+    root.write(
+        "/etc/apk/repositories.d/distfeeds.list",
+        "https://downloads.openwrt.org/releases/25.12/targets/zte/zx279133/packages/packages.adb\n\
+         https://downloads.openwrt.org/releases/25.12/packages/aarch64_cortex-a53/base/packages.adb\n",
+    );
+
+    // 1. Preinit MRU must be a no-op on ath12k G7715V5
+    let pre_changed = crate::early::run_preinit_mru(&crate::env::Env::new(root.path()), 0).unwrap();
+    assert!(!pre_changed);
+    assert!(!root.join("/etc/modules.d/mt7996e").exists());
+
+    // 2. Early phase: E1 sets compat_version='1.0' for 217M shared UBI
+    let early = run_phase(root.path(), Phase::Early).unwrap();
+    assert!(early.warnings.is_empty());
+    assert_eq!(root.uci("system").get("@system[0]", "compat_version"), Some("1.0"));
+
+    // 3. Main phase: full migration
+    let main = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(main.end_schema, CURRENT_SCHEMA);
+    assert!(main.warnings.is_empty(), "unexpected warnings: {:?}", main.warnings);
+
+    // LAN stays 192.168.1.1 (not G100S 192.168.100.1), fttr0 bridged, zx201_conduit preserved
+    let net = root.uci("network");
+    assert_eq!(net.get("lan", "ipaddr"), Some("192.168.1.1"));
+    assert_eq!(net.get("zx201_conduit", "device"), Some("eth0"));
+    assert_eq!(net.get("zx201_conduit", "proto"), Some("none"));
+    let br_ports = net.get_list("@device[0]", "ports");
+    assert!(br_ports.contains(&"fttr0"), "expected fttr0 in br-lan: {br_ports:?}");
+
+    // ZRAM configured for 512M/96M-CMA board (192 MiB LZ4)
+    let sys = root.uci("system");
+    assert_eq!(sys.get("@system[0]", "zram_enabled"), Some("1"));
+    assert_eq!(sys.get("@system[0]", "zram_size_mb"), Some("192"));
+    assert_eq!(sys.get("@system[0]", "zram_comp_algo"), Some("lz4"));
+
+    // Wi-Fi fresh baseline applied WITHOUT mt7996e MRU / S13 / S14 hacks
+    assert!(!root.join("/etc/modules.d/mt7996e").exists());
+    let w = root.uci("wireless");
+    assert_eq!(w.get("radio0", "country"), Some("CN"));
+    assert_eq!(w.get("radio1", "country"), Some("CN"));
+    assert_eq!(w.get("radio1", "htmode"), Some("EHT160"));
+    assert!(
+        w.get_list("radio0", "hostapd_options").is_empty(),
+        "must not inject mt7996e he_twt_responder=0 onto ath12k"
+    );
+    assert_eq!(w.get("default_radio1", "uapsd"), None);
+
+    // distfeeds comments broken upstream target, does NOT create G100-specific g100s-kmods.list
+    let dist = root.read("/etc/apk/repositories.d/distfeeds.list");
+    assert!(dist.contains("# https://downloads.openwrt.org/releases/25.12/targets/zte/zx279133/"));
+    assert!(!root.join("/etc/apk/repositories.d/g100s-kmods.list").exists());
+
+    // /etc/ferro preserved in sysupgrade.conf
+    let sysup = root.read("/etc/sysupgrade.conf");
+    assert!(sysup.contains("/etc/ferro"));
+
+    // Second pass is 100% idempotent
+    let main2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(main2.end_schema, CURRENT_SCHEMA);
+    assert!(main2.warnings.is_empty());
+}
+
+#[test]
+fn suite_f7015tv3_wired_only_fresh_and_idempotent() {
+    const MTD_F7015TV3_230M: &str = "\
+dev:    size   erasesize  name
+mtd0: 00300000 00020000 \"u-boot\"
+mtd1: 00200000 00020000 \"others\"
+mtd2: 00400000 00020000 \"parameter tags\"
+mtd3: 01000000 00020000 \"kernel\"
+mtd4: 0e600000 00020000 \"ubi\"
+";
+    let root = TestRoot::new("f7015tv3-wired-only");
+    root.setup_board("zte,f7015tv3", MTD_F7015TV3_230M, 482_752, 0, "6.1.1");
+    root.setup_fresh_base_configs();
+    root.add_init_service("zram", 15, true);
+    root.add_init_service("zx279133-wan-ports", 19, false);
+    root.add_init_service("uhttpd", 50, true);
+    root.add_init_service("rpcd", 12, true);
+    root.add_init_service("swanctl", 90, true);
+    // Wired-only F7015TV3: PON DT node present, blue:lan1..4 LEDs present,
+    // ZERO wireless UCI, ZERO ieee80211 PHY, ZERO mt7996e module, ZERO FTTR DT!
+    root.mkdir("/proc/device-tree/soc/ethernet@19000000/pon");
+    for idx in 1..=4 {
+        root.mkdir(&format!("/sys/class/leds/blue:lan{idx}"));
+    }
+    root.setup_factory_mac("a4:12:34:56:78:9a");
+
+    // 1. preinit_mru is a clean no-op on wired-only F7015TV3
+    assert!(!preinit_mru(root.path()).unwrap());
+
+    // 2. Phase::Early: consolidates PON, sets DUID-LL from factory MAC, syncs compat_version=1.0
+    let early_rep = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(early_rep.end_schema, 2);
+    assert!(early_rep.warnings.is_empty(), "{:?}", early_rep.warnings);
+    assert_eq!(
+        root.uci("system").get("@system[0]", "compat_version"),
+        Some("1.0")
+    );
+    assert_eq!(
+        root.uci("network").get("globals", "dhcp_default_duid"),
+        Some("00030001a4123456789a")
+    );
+
+    // 3. Phase::Main: reaches CURRENT_SCHEMA with zero errors/warnings and zero wireless files
+    let main_rep = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(main_rep.end_schema, CURRENT_SCHEMA);
+    assert!(main_rep.warnings.is_empty(), "{:?}", main_rep.warnings);
+    assert!(!root.join("/etc/config/wireless").exists());
+    assert!(!root.join("/etc/modules.d/mt7996e").exists());
+
+    let net = root.uci("network");
+    assert_eq!(net.get("lan", "ipaddr"), Some("192.168.1.1"));
+    assert_eq!(net.get("zx201_conduit", "device"), None);
+
+    let sys = root.uci("system");
+    assert_eq!(sys.get("@system[0]", "compat_version"), Some("1.0"));
+    assert_eq!(sys.get("@system[0]", "timezone"), Some("CST-8"));
+    assert_eq!(sys.get("@system[0]", "zram_enabled"), Some("1"));
+    assert_eq!(sys.get("@system[0]", "zram_size_mb"), Some("192"));
+    assert_eq!(sys.get("led_lan1", "sysfs"), Some("blue:lan1"));
+    assert_eq!(sys.get("led_lan4", "sysfs"), Some("blue:lan4"));
+
+    let fw = root.uci("firewall");
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading"), Some("1"));
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading_hw"), Some("1"));
+    assert_eq!(fw.get("@defaults[0]", "fullcone"), Some("2"));
+
+    let cf = root.uci("cpufreq");
+    assert_eq!(cf.get("@cpufreq[0]", "governor"), Some("performance"));
+    assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some("1200000"));
+
+    assert_eq!(root.uci("dhcp").get("@dnsmasq[0]", "filter_aaaa"), Some("0"));
+    assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+    assert!(root.join("/etc/ferro").is_dir());
+
+    let st = status(root.path()).unwrap();
+    assert!(st.up_to_date);
+    assert_eq!(st.board, "zte,f7015tv3");
+    assert!(!st.is_g100);
+
+    // 4. Pass 2 is 100% idempotent with zero crashes
+    let pass2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(pass2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(pass2.end_schema, CURRENT_SCHEMA);
+    assert!(pass2.warnings.is_empty(), "{:?}", pass2.warnings);
+    assert!(!root.join("/etc/config/wireless").exists());
+}
+
+#[test]
+fn bpi_r4_migration_preserves_1800mhz_cpu_skips_zte_guards_and_keeps_ferro_dir() {
+    let root = TestRoot::new("bpi-r4-clean");
+    root.write("/tmp/sysinfo/board_name", "bananapi,bpi-r4\n");
+    root.write_bytes(
+        "/proc/device-tree/compatible",
+        b"bananapi,bpi-r4\0mediatek,mt7988a\0",
+    );
+    root.write(
+        "/proc/meminfo",
+        "MemTotal:       4096000 kB\nMemAvailable:   3600000 kB\n",
+    );
+    root.write("/etc/zwrt_version", "6.1.1\n");
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS-R4'\n\toption compat_version '1.1'\n",
+    );
+    root.write(
+        "/etc/config/network",
+        "config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n",
+    );
+    root.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '400000'\n\toption maxfreq '1800000'\n",
+    );
+    root.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption syn_flood '1'\n",
+    );
+    root.write("/sys/class/net/sfp-wan/type", "1\n");
+    root.write("/sys/class/net/sfp-wan/address", "00:11:22:33:44:55\n");
+
+    // Preinit MRU must NOT patch mt7996e with ZTE-only zte_mru=1 on BPI-R4
+    root.write("/etc/modules.d/mt7996e", "mt7996e\n");
+    assert!(!preinit_mru(root.path()).unwrap());
+    assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+
+    let st0 = status(root.path()).unwrap();
+    assert_eq!(st0.board, "bananapi,bpi-r4");
+    assert!(!st0.is_g100);
+
+    // Phase::Early + Phase::Main complete cleanly with zero errors
+    let rep_early = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(rep_early.end_schema, 2);
+    let rep_main = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep_main.end_schema, CURRENT_SCHEMA);
+
+    // 1. MT7988A 1800 MHz CPUFreq MUST NOT be clamped to ZX279133 1200 MHz!
+    let cf = root.uci("cpufreq");
+    assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some("1800000"));
+    assert_eq!(cf.get("@cpufreq[0]", "minfreq"), Some("400000"));
+    assert_eq!(cf.get("@cpufreq[0]", "governor"), Some("schedutil"));
+
+    // 2. 4 GiB BPI-R4 MUST NOT receive the 512 MiB G100 conntrack=16384 cap!
+    assert!(!root.join("/etc/sysctl.d/96-g100-conntrack.conf").exists());
+
+    // 3. No ZTE PON config or compat_version clobbering
+    assert!(!root.join("/etc/config/pon").exists());
+    assert_eq!(
+        root.uci("system").get("@system[0]", "compat_version"),
+        Some("1.1")
+    );
+
+    // 4. Standard OpenWrt firewall flow_offloading_hw + /etc/ferro sysupgrade keep ARE configured
+    let fw = root.uci("firewall");
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading"), Some("1"));
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading_hw"), Some("1"));
+    assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+    assert_eq!(
+        root.uci("network").get("globals", "dhcp_default_duid"),
+        Some("00030001001122334455")
+    );
+
+    // 5. Pass 2 is strictly idempotent
+    let rep2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(rep2.end_schema, CURRENT_SCHEMA);
+}
+
+// ============================================================================
+// Suite: Pure x86_64 Generic (QEMU / Intel N100, eth0/eth1, zero ZTE/Wi-Fi/MTD/UBI)
+// ============================================================================
+#[test]
+fn suite_x86_64_generic_fresh_and_idempotent() {
+    let root = TestRoot::new("x86-64-generic");
+    let _ = fs::remove_dir_all(root.join("/proc/device-tree"));
+    root.write("/sys/devices/virtual/dmi/id/sys_vendor", "QEMU\n");
+    root.write(
+        "/sys/devices/virtual/dmi/id/product_name",
+        "Standard PC (Q35 + ICH9, 2009)\n",
+    );
+    root.write("/tmp/sysinfo/board_name", "qemu-standard-pc-q35-ich9-2009\n");
+    root.write(
+        "/proc/meminfo",
+        "MemTotal:        4194304 kB\nMemAvailable:    3800000 kB\n",
+    );
+    root.write("/etc/zwrt_version", "6.1.1\n");
+
+    // Global unicast NICs eth0 (LAN) + eth1 (WAN) — no ZTE factory partition, no MTD, no Wi-Fi PHYs
+    root.write("/sys/class/net/eth0/type", "1\n");
+    root.write("/sys/class/net/eth0/address", "00:e0:4c:20:00:01\n");
+    root.mkdir("/sys/class/net/eth0/device");
+    root.write("/sys/class/net/eth1/type", "1\n");
+    root.write("/sys/class/net/eth1/address", "00:e0:4c:20:00:02\n");
+    root.mkdir("/sys/class/net/eth1/device");
+
+    root.write(
+        "/etc/config/ferroos",
+        "config migration 'migration'\n\toption schema_version '0'\n\toption last_firmware ''\n",
+    );
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'FerroOS'\n\toption timezone 'UTC'\n\toption zonename 'UTC'\n",
+    );
+    root.write(
+        "/etc/config/network",
+        "config interface 'loopback'\n\toption device 'lo'\n\toption proto 'static'\n\n\
+         config globals 'globals'\n\toption ula_prefix 'fd00::/48'\n\n\
+         config interface 'lan'\n\toption device 'eth0'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n\toption netmask '255.255.255.0'\n\n\
+         config interface 'wan'\n\toption device 'eth1'\n\toption proto 'dhcp'\n",
+    );
+    root.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption input 'REJECT'\n\toption output 'ACCEPT'\n\toption forward 'REJECT'\n",
+    );
+    root.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '800000'\n\toption maxfreq '3400000'\n",
+    );
+    root.write(
+        "/etc/config/uhttpd",
+        "config uhttpd 'main'\n\toption home '/www'\n",
+    );
+    root.write("/www/ferro/index.html", "<!doctype html>\n");
+    root.add_init_service("uhttpd", 50, true);
+
+    assert_eq!(preinit_mru(root.path()).unwrap(), false);
+    let r_early = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(r_early.end_schema, 2);
+    let r_main = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(r_main.end_schema, CURRENT_SCHEMA);
+    assert!(r_main.warnings.is_empty(), "warnings: {:?}", r_main.warnings);
+
+    let st = status(root.path()).unwrap();
+    assert!(st.up_to_date);
+    assert!(!st.is_g100);
+    assert_eq!(st.board, "qemu-standard-pc-q35-ich9-2009");
+
+    // S02 generated DUID-LL from eth0 MAC; S03 did NOT clobber lan.device='eth0' or IP!
+    let net = root.uci("network");
+    assert_eq!(net.get("globals", "dhcp_default_duid"), Some("0003000100e04c200001"));
+    assert_eq!(net.get("lan", "device"), Some("eth0"));
+    assert_eq!(net.get("lan", "ipaddr"), Some("192.168.1.1"));
+    assert_eq!(net.get("globals", "packet_steering"), None);
+
+    // S05 enabled software flow_offloading='1' with flow_offloading_hw='0' (safe for generic x86 NICs)
+    let fw = root.uci("firewall");
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading"), Some("1"));
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading_hw"), Some("0"));
+
+    // S06 did NOT throttle x86_64 cpufreq to 1200 MHz!
+    let cf = root.uci("cpufreq");
+    assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some("3400000"));
+    assert_eq!(cf.get("@cpufreq[0]", "minfreq"), Some("800000"));
+
+    // S07 did NOT write 16384-entry G100 conntrack cap!
+    assert!(!root.join("/etc/sysctl.d/96-g100-conntrack.conf").exists());
+
+    // R5 ensured /etc/ferro persistence across x86_64 sysupgrade
+    assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+    // S01 did NOT fabricate /etc/config/pon on a non-PON machine
+    assert!(!root.join("/etc/config/pon").exists());
+
+    // Pass 2 must be strictly idempotent
+    let r_main2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(r_main2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(r_main2.end_schema, CURRENT_SCHEMA);
+}
+
+// ============================================================================
+// Suite 10: Realtek Taurus (`RTL9617C` / `tianyi,tyfza1-2p5g`) Early + Main
+// ============================================================================
+#[test]
+fn suite10_realtek_taurus_early_and_main_idempotent_without_zte_side_effects() {
+    let root = TestRoot::new("s10-taurus");
+    root.write("/tmp/sysinfo/board_name", "tianyi,tyfza1-2p5g\n");
+    root.write_bytes(
+        "/proc/device-tree/compatible",
+        b"tianyi,tyfza1-2p5g\0realtek,rtl9617c\0",
+    );
+    root.write(
+        "/proc/mtd",
+        "dev:    size   erasesize  name\n\
+         mtd0: 00040000 00020000 \"boot\"\n\
+         mtd3: 0f5c0000 00020000 \"ubi_device\"\n",
+    );
+    root.write(
+        "/proc/meminfo",
+        "MemTotal:       456704 kB\nCmaTotal:       0 kB\n",
+    );
+    root.write("/etc/zwrt_version", "6.0.4\n");
+    root.setup_fresh_base_configs();
+
+    // Realtek Taurus hardware nodes: pon0 + 4f5500000.pon + rtw89 Wi-Fi 6 (NO mt7996e, NO zte-pon)
+    root.write("/sys/bus/platform/devices/4f5500000.pon/factory_onu_mac", "C4:70:0B:96:17:02\n");
+    root.write("/sys/class/net/pon0/address", "c4:70:0b:96:17:02\n");
+    root.mkdir("/sys/class/ieee80211/phy0");
+    root.write(
+        "/etc/config/pon",
+        "config pon 'pon'\n\toption mode 'epon-d10g'\n\toption onu_mac 'C4:70:0B:96:17:02'\n",
+    );
+    root.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'HE20'\n\n\
+         config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption network 'lan'\n\toption mode 'ap'\n\toption ssid 'Taurus-2G'\n\toption encryption 'sae-mixed'\n\n\
+         config wifi-device 'radio1'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'HE80'\n\n\
+         config wifi-iface 'default_radio1'\n\toption device 'radio1'\n\toption network 'lan'\n\toption mode 'ap'\n\toption ssid 'Taurus-5G'\n\toption encryption 'sae-mixed'\n",
+    );
+    root.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '400000'\n\toption maxfreq '1200000'\n",
+    );
+
+    // Phase::Early -> syncs compat_version='1.0' (fitblk) without creating ZTE-only files
+    let env = crate::env::Env::new(root.path());
+    assert!(env.is_taurus_board());
+    assert!(env.has_pon_hardware());
+    assert_eq!(env.board_name(), "tianyi,tyfza1-2p5g");
+    assert_eq!(env.read_factory_mac(), Some([0xc4, 0x70, 0x0b, 0x96, 0x17, 0x02]));
+    let _early = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(root.uci("system").get("@system[0]", "compat_version"), Some("1.0"));
+
+    // Phase::Main Pass 1
+    let main1 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(main1.end_schema, CURRENT_SCHEMA);
+
+    // Taurus-safe behaviors verified:
+    // - ZRAM 192 MiB configured on 512 MiB board
+    assert_eq!(root.uci("system").get("@system[0]", "zram_size_mb"), Some("192"));
+    // - /etc/ferro preserved across fitblk sysupgrade
+    assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+    // - Upstream rtl9617c-pon-control `/etc/config/pon` (`config pon 'pon'`) untouched
+    assert_eq!(root.uci("pon").get("pon", "mode"), Some("epon-d10g"));
+    assert!(!root.join("/etc/config/zte_pon").exists());
+    // - ZTE-only cpufreq minfreq 688128 NOT forced on Cortex-A55
+    assert_eq!(root.uci("cpufreq").get("@cpufreq[0]", "minfreq"), Some("400000"));
+    // - ZTE-only LAN .100.1 rewrite skipped
+    assert_eq!(root.uci("network").get("lan", "ipaddr"), Some("192.168.1.1"));
+    // - Zero MT7996E / ZTE kmod / ZTE wan-ports artifacts created
+    assert!(!root.join("/etc/modules.d/mt7996e").exists());
+    assert!(!root.join("/etc/opkg/g100s-kmods.list").exists());
+    assert!(!root.join("/etc/hotplug.d/iface/98-zx279133-wan-ports").exists());
+    // - rtw89 Wi-Fi 6 config untouched
+    assert_eq!(root.uci("wireless").get("radio0", "htmode"), Some("HE20"));
+    assert_eq!(root.uci("wireless").get("radio1", "htmode"), Some("HE80"));
+
+    // Phase::Main Pass 2 -> strictly idempotent (zero schema churn, zero file mutations)
+    let before_sys = root.read("/etc/config/system");
+    let before_pon = root.read("/etc/config/pon");
+    let before_net = root.read("/etc/config/network");
+    let before_wl = root.read("/etc/config/wireless");
+    let main2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(main2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(main2.end_schema, CURRENT_SCHEMA);
+    assert_eq!(root.read("/etc/config/system"), before_sys);
+    assert_eq!(root.read("/etc/config/pon"), before_pon);
+    assert_eq!(root.read("/etc/config/network"), before_net);
+    assert_eq!(root.read("/etc/config/wireless"), before_wl);
+}
+
+#[test]
+fn suite_realtek_taurus_pt1500_pt1570_tyfca1_fresh_guards_and_idempotency() {
+    const MTD_TAURUS_FITBLK: &str = "\
+dev:    size   erasesize  name\n\
+mtd0: 00200000 00020000 \"boot\"\n\
+mtd1: 00040000 00020000 \"env\"\n\
+mtd2: 00040000 00020000 \"env2\"\n\
+mtd3: 00040000 00020000 \"static_conf\"\n\
+mtd4: 0f5c0000 00020000 \"ubi_device\"\n";
+
+    // 1. PT1500-H10 (wired-only RTL9617C, no Wi-Fi PHY, no /etc/config/wireless, PE0+PE1 free)
+    let pt1500 = TestRoot::new("taurus-pt1500");
+    pt1500.write("/tmp/sysinfo/board_name", "youhua,pt1500-h10-2p5g\n");
+    pt1500.write_bytes(
+        "/proc/device-tree/compatible",
+        b"youhua,pt1500-h10-2p5g\0realtek,rtl9617c\0",
+    );
+    pt1500.write("/proc/mtd", MTD_TAURUS_FITBLK);
+    pt1500.write("/proc/meminfo", "MemTotal:       498000 kB\nCmaTotal:            0 kB\n");
+    pt1500.write("/etc/zwrt_version", "6.1.1\n");
+    pt1500.setup_fresh_base_configs();
+    pt1500.setup_random_netdev("pon0", "00:e0:4c:15:00:01");
+    pt1500.write("/etc/modules.d/mt7996e", "mt7996e\n");
+    pt1500.write_exec("/etc/init.d/zx279133-wan-ports", "#!/bin/sh /etc/rc.common\nSTART=20\n");
+
+    // preinit-mru MUST NOT touch mt7996e on Taurus
+    assert!(!preinit_mru(pt1500.path()).unwrap());
+    assert!(!pt1500.read("/etc/modules.d/mt7996e").contains("zte_mru="));
+
+    let e1 = run_phase(pt1500.path(), Phase::Early).unwrap();
+    assert_eq!(e1.end_schema, 2);
+    assert_eq!(pt1500.uci("system").get("@system[0]", "compat_version"), Some("1.0"));
+    assert!(
+        !pt1500.join("/etc/config/pon").exists(),
+        "must not create ZTE /etc/config/pon on Taurus"
+    );
+    assert_eq!(
+        pt1500.uci("network").get("globals", "dhcp_default_duid"),
+        Some("0003000100e04c150001")
+    );
+
+    let m1 = run_phase(pt1500.path(), Phase::Main).unwrap();
+    assert_eq!(m1.end_schema, CURRENT_SCHEMA);
+    assert!(m1.warnings.is_empty(), "{:?}", m1.warnings);
+    // Keeps 192.168.1.1 (not G100S 192.168.100.1), sets ZRAM 192M, filter_aaaa=0, /etc/ferro kept
+    assert_eq!(pt1500.uci("network").get("lan", "ipaddr"), Some("192.168.1.1"));
+    assert_eq!(pt1500.uci("system").get("@system[0]", "zram_size_mb"), Some("192"));
+    assert_eq!(pt1500.uci("dhcp").get("@dnsmasq[0]", "filter_aaaa"), Some("0"));
+    // Preserves valid Taurus 500 MHz OPP instead of overwriting with ZTE's 688128 kHz!
+    assert_eq!(pt1500.uci("cpufreq").get("@cpufreq[0]", "minfreq"), Some("500000"));
+    assert_eq!(pt1500.uci("cpufreq").get("@cpufreq[0]", "maxfreq"), Some("1200000"));
+    assert!(pt1500.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+    // Non-ZTE guards: no zx279133-wan-ports, no g100s-kmods.list, no wireless mutation
+    assert!(!pt1500.is_rc_enabled("zx279133-wan-ports"));
+    assert!(!pt1500.join("/etc/apk/repositories.d/g100s-kmods.list").exists());
+    assert!(!pt1500.join("/etc/config/wireless").exists());
+
+    let st = status(pt1500.path()).unwrap();
+    assert!(!st.is_g100);
+    assert!(st.is_realtek_taurus);
+    assert!(st.up_to_date);
+    assert_eq!(st.board, "youhua,pt1500-h10-2p5g");
+
+    // Pass 2 strictly idempotent
+    let m2 = run_phase(pt1500.path(), Phase::Main).unwrap();
+    assert_eq!(m2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(m2.end_schema, CURRENT_SCHEMA);
+
+    // 2. PT1570-H10-CT (Wi-Fi 6 rtw89 + WFO + USB 3.0)
+    let pt1570 = TestRoot::new("taurus-pt1570");
+    pt1570.write("/tmp/sysinfo/board_name", "youhua,pt1570-h10-ct-2p5g\n");
+    pt1570.write_bytes(
+        "/proc/device-tree/compatible",
+        b"youhua,pt1570-h10-ct-2p5g\0realtek,rtl9617c\0",
+    );
+    pt1570.write("/proc/mtd", MTD_TAURUS_FITBLK);
+    pt1570.write("/proc/meminfo", "MemTotal:       498000 kB\nCmaTotal:            0 kB\n");
+    pt1570.write("/etc/zwrt_version", "6.1.1\n");
+    pt1570.setup_fresh_base_configs();
+    pt1570.mkdir("/sys/class/ieee80211/phy0");
+    pt1570.mkdir("/sys/class/ieee80211/phy1");
+    pt1570.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '5g'\n\toption htmode 'HE80'\n\toption channel '36'\n\n\
+         config wifi-iface 'default_radio0'\n\toption device 'radio0'\n\toption mode 'ap'\n\toption disabled '1'\n",
+    );
+    run_phase(pt1570.path(), Phase::Early).unwrap();
+    run_phase(pt1570.path(), Phase::Main).unwrap();
+    // Must NOT rewrite rtw89 Wi-Fi 6 HE80 into ZTE Wi-Fi 7 EHT160 or force ZWRT SSID!
+    let w1570 = pt1570.uci("wireless");
+    assert_eq!(w1570.get("radio0", "htmode"), Some("HE80"));
+    assert_eq!(w1570.get("default_radio0", "disabled"), Some("1"));
+    assert_eq!(pt1570.uci("cpufreq").get("@cpufreq[0]", "maxfreq"), Some("1200000"));
+
+    // 3. TYFCA1 2.5G (RTL9607DM GPON/EPON): MUST cap CPUFreq at 1050 MHz (prevent 1100+ MHz lockup!)
+    let tyfca1 = TestRoot::new("taurus-tyfca1");
+    tyfca1.write("/tmp/sysinfo/board_name", "tianyi,tyfca1-2p5g\n");
+    tyfca1.write_bytes(
+        "/proc/device-tree/compatible",
+        b"tianyi,tyfca1-2p5g\0realtek,rtl9617c\0",
+    );
+    tyfca1.write("/proc/mtd", MTD_TAURUS_FITBLK);
+    tyfca1.write("/proc/meminfo", "MemTotal:       498000 kB\nCmaTotal:            0 kB\n");
+    tyfca1.write("/etc/zwrt_version", "6.1.1\n");
+    tyfca1.setup_fresh_base_configs();
+    // Simulate a config requesting unsafe 1200 MHz (and unset minfreq) on RTL9607DM
+    tyfca1.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption maxfreq '1200000'\n",
+    );
+    run_phase(tyfca1.path(), Phase::Early).unwrap();
+    run_phase(tyfca1.path(), Phase::Main).unwrap();
+    assert_eq!(tyfca1.uci("system").get("@system[0]", "compat_version"), Some("1.0"));
+    assert_eq!(
+        tyfca1.uci("cpufreq").get("@cpufreq[0]", "maxfreq"),
+        Some("1050000"),
+        "TYFCA1 RTL9607DM must clamp maxfreq to 1050000 kHz"
+    );
+    assert_eq!(tyfca1.uci("cpufreq").get("@cpufreq[0]", "minfreq"), Some("400000"));
+}
+
+#[test]
+fn tyfza1_fpga_and_asic_migration_is_taurus_safe_with_zero_zte_leakage() {
+    const MTD_TYFZA1_256M: &str = "\
+dev:    size   erasesize  name
+mtd0: 00200000 00020000 \"boot\"
+mtd1: 00040000 00020000 \"env\"
+mtd2: 00040000 00020000 \"env2\"
+mtd3: 00040000 00020000 \"static_conf\"
+mtd4: 0f5c0000 00020000 \"ubi_device\"
+";
+
+    for (tag, compat) in [
+        ("tyfza1-fpga", "tianyi,tyfza1-2p5g"),
+        ("tyfza1-ct", "chinatelecom,tyfza1-2p5g"),
+        ("tyfza1-generic", "tianyi,tyfza1"),
+        ("tyfza1-asic", "tianyi,tyfza1-2p5g-asic"),
+    ] {
+        let root = TestRoot::new(tag);
+        root.setup_board(compat, MTD_TYFZA1_256M, 497_664, 0, "6.1.1");
+        root.setup_fresh_base_configs();
+        root.add_init_service("zram", 15, true);
+        root.write("/etc/modules.d/mt7996e", "mt7996e\n");
+        root.write(
+            "/etc/config/cpufreq",
+            "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '400000'\n\toption maxfreq '1000000'\n",
+        );
+        root.write(
+            "/etc/config/pon",
+            "config pon 'main'\n\toption device 'pon0'\n\toption mode '10gepon'\n",
+        );
+        root.mkdir("/sys/class/net/pon0");
+        root.write("/sys/class/net/pon0/type", "1\n");
+        root.write("/sys/class/net/pon0/address", "48:57:02:11:22:33\n");
+        root.mkdir("/etc/apk/repositories.d");
+
+        // Preinit MRU must NOT touch mt7996e on Realtek Taurus
+        assert!(!preinit_mru(root.path()).unwrap());
+        assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+
+        let env = crate::env::Env::new(root.path());
+        assert!(!env.is_g100_board());
+        assert!(env.is_tyfza1_board());
+        assert!(env.is_realtek_taurus_board());
+        assert!(env.has_pon_hardware());
+        assert_eq!(env.find_pon_netdev().as_deref(), Some("pon0"));
+
+        let rep_e = run_phase(root.path(), Phase::Early).unwrap();
+        assert_eq!(rep_e.end_schema, 2);
+        assert_eq!(
+            root.uci("system").get("@system[0]", "compat_version"),
+            Some("1.0")
+        );
+        assert_eq!(
+            root.uci("network").get("globals", "dhcp_default_duid"),
+            Some("00030001485702112233")
+        );
+        assert_eq!(root.uci("pon").get("main", "device"), Some("pon0"));
+        assert_eq!(root.uci("pon").get("main", "mode"), Some("10gepon"));
+
+        let rep_m = run_phase(root.path(), Phase::Main).unwrap();
+        assert_eq!(rep_m.end_schema, CURRENT_SCHEMA);
+
+        assert_eq!(root.uci("network").get("lan", "ipaddr"), Some("192.168.1.1"));
+        assert_eq!(root.uci("system").get("@system[0]", "zram_size_mb"), Some("192"));
+        assert_eq!(root.uci("system").get("@system[0]", "zram_comp_algo"), Some("lz4"));
+        assert_eq!(root.uci("cpufreq").get("@cpufreq[0]", "minfreq"), Some("400000"));
+        assert_eq!(root.uci("cpufreq").get("@cpufreq[0]", "maxfreq"), Some("1000000"));
+        assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+        assert!(!root.join("/etc/apk/repositories.d/g100s-kmods.list").exists());
+        assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+        assert!(root.uci("network").section_by_name("zx201_conduit").is_none());
+
+        let st = status(root.path()).unwrap();
+        assert!(st.up_to_date);
+        assert!(!st.is_g100);
+        assert_eq!(st.board, compat);
+    }
+}
+
+#[test]
+fn suite_gl_mt6000_emmc_fresh_guards_and_idempotency() {
+    let root = TestRoot::new("gl-mt6000-emmc");
+    root.write("/tmp/sysinfo/board_name", "glinet,gl-mt6000\n");
+    root.write_bytes(
+        "/proc/device-tree/compatible",
+        b"glinet,gl-mt6000\0mediatek,mt7986a\0",
+    );
+    root.write(
+        "/proc/meminfo",
+        "MemTotal:       1048576 kB\nMemAvailable:    820000 kB\n",
+    );
+    root.write("/etc/zwrt_version", "6.1.1\n");
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'Flint2'\n",
+    );
+    root.write(
+        "/etc/config/network",
+        "config globals 'globals'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.8.1'\n",
+    );
+    root.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '400000'\n\toption maxfreq '2000000'\n",
+    );
+    root.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption syn_flood '1'\n",
+    );
+    root.write(
+        "/etc/config/wireless",
+        "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '2g'\n\toption channel '6'\n\toption htmode 'HE20'\n\n\
+         config wifi-device 'radio1'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n\toption htmode 'HE160'\n",
+    );
+    root.write_exec("/etc/init.d/zram", "#!/bin/sh\nSTART=15\n");
+    root.write("/sys/class/net/eth1/type", "1\n");
+    root.write("/sys/class/net/eth1/address", "94:83:c4:12:34:56\n");
+    root.write("/etc/modules.d/mt7915e", "mt7915e wed_enable=Y\n");
+    root.write("/etc/modules.d/mt7996e", "mt7996e\n");
+
+    assert!(!preinit_mru(root.path()).unwrap());
+    assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+    assert_eq!(root.read("/etc/modules.d/mt7915e"), "mt7915e wed_enable=Y\n");
+
+    let st0 = status(root.path()).unwrap();
+    assert_eq!(st0.board, "glinet,gl-mt6000");
+    assert!(!st0.is_g100);
+
+    let rep_early = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(rep_early.end_schema, 2);
+    let rep_main = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep_main.end_schema, CURRENT_SCHEMA);
+
+    let cf = root.uci("cpufreq");
+    assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some("2000000"));
+    assert_eq!(cf.get("@cpufreq[0]", "governor"), Some("schedutil"));
+
+    assert!(!root.join("/etc/sysctl.d/96-g100-conntrack.conf").exists());
+    let sys = root.uci("system");
+    assert_eq!(sys.get("@system[0]", "compat_version"), Some("1.0"));
+    assert_eq!(sys.get("@system[0]", "zram_size_mb"), Some("256"));
+
+    assert!(!root.join("/etc/config/pon").exists());
+    let net = root.uci("network");
+    assert_eq!(net.get("lan", "ipaddr"), Some("192.168.8.1"));
+    assert_eq!(net.get("globals", "packet_steering"), None);
+    assert_eq!(
+        net.get("globals", "dhcp_default_duid"),
+        Some("000300019483c4123456")
+    );
+    let wifi = root.uci("wireless");
+    assert_eq!(wifi.get("radio0", "htmode"), Some("HE20"));
+    assert_eq!(wifi.get("radio1", "htmode"), Some("HE160"));
+
+    let fw = root.uci("firewall");
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading"), Some("1"));
+    assert_eq!(fw.get("@defaults[0]", "flow_offloading_hw"), Some("1"));
+    assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+
+    let rep2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(rep2.end_schema, CURRENT_SCHEMA);
+}
+
+#[test]
+fn suite_redmi_ax6000_ubootmod_fit_guards_and_idempotency() {
+    let root = TestRoot::new("redmi-ax6000-ubootmod");
+    root.write(
+        "/tmp/sysinfo/board_name",
+        "xiaomi,redmi-router-ax6000-ubootmod\n",
+    );
+    root.write_bytes(
+        "/proc/device-tree/compatible",
+        b"xiaomi,redmi-router-ax6000-ubootmod\0mediatek,mt7986a\0",
+    );
+    root.write(
+        "/proc/meminfo",
+        "MemTotal:        524288 kB\nMemAvailable:    390000 kB\n",
+    );
+    root.write("/etc/zwrt_version", "6.1.1\n");
+    root.write(
+        "/etc/config/system",
+        "config system\n\toption hostname 'Redmi-AX6000'\n",
+    );
+    root.write(
+        "/etc/config/network",
+        "config globals 'globals'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n",
+    );
+    root.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '400000'\n\toption maxfreq '2000000'\n",
+    );
+    root.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption syn_flood '1'\n",
+    );
+    root.write_exec("/etc/init.d/zram", "#!/bin/sh\nSTART=15\n");
+    root.write("/sys/class/net/wan/type", "1\n");
+    root.write("/sys/class/net/wan/address", "28:d1:27:aa:bb:cc\n");
+
+    assert!(!preinit_mru(root.path()).unwrap());
+    let rep_early = run_phase(root.path(), Phase::Early).unwrap();
+    assert_eq!(rep_early.end_schema, 2);
+    let rep_main = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep_main.end_schema, CURRENT_SCHEMA);
+
+    let sys = root.uci("system");
+    assert_eq!(sys.get("@system[0]", "compat_version"), Some("1.0"));
+    assert_eq!(sys.get("@system[0]", "zram_size_mb"), Some("192"));
+    assert_eq!(
+        root.uci("cpufreq").get("@cpufreq[0]", "maxfreq"),
+        Some("2000000")
+    );
+    assert!(!root.join("/etc/sysctl.d/96-g100-conntrack.conf").exists());
+    assert!(!root.join("/etc/config/pon").exists());
+    assert_eq!(
+        root.uci("network").get("globals", "dhcp_default_duid"),
+        Some("0003000128d127aabbcc")
+    );
+    assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+
+    let rep2 = run_phase(root.path(), Phase::Main).unwrap();
+    assert_eq!(rep2.start_schema, CURRENT_SCHEMA);
+    assert_eq!(rep2.end_schema, CURRENT_SCHEMA);
+}
+
+#[test]
+fn suite_filogic_wifi7_duo_bt8_and_gl_mt3600be_guards_and_idempotency() {
+    let bt8_mtd = "dev:    size   erasesize  name\n\
+                   mtd0: 00400000 00020000 \"Bootloader\"\n\
+                   mtd1: 07c00000 00020000 \"UBI_DEV\"\n";
+    let r_bt8 = TestRoot::new("filogic-bt8");
+    r_bt8.setup_board("asus,zenwifi-bt8", bt8_mtd, 1_048_576, 0, "6.1.1");
+    r_bt8.write("/etc/modules.d/mt7996e", "mt7996e wed_enable=1\n");
+    r_bt8.write("/etc/config/system", "config system\n\toption timezone 'UTC'\n");
+    r_bt8.write(
+        "/etc/config/network",
+        "config globals 'globals'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n\n\
+         config interface 'wan'\n\toption device 'wan'\n\toption proto 'dhcp'\n",
+    );
+    r_bt8.write(
+        "/etc/config/firewall",
+        "config defaults\n\toption input 'REJECT'\n",
+    );
+    r_bt8.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption maxfreq '1800000'\n",
+    );
+    r_bt8.write_exec("/etc/init.d/zram", "#!/bin/sh\n");
+    r_bt8.mkdir("/etc/sysctl.d");
+    r_bt8.write("/sys/class/net/wan/type", "1\n");
+    r_bt8.write("/sys/class/net/wan/address", "ac:9e:17:11:22:33\n");
+
+    assert!(!preinit_mru(r_bt8.path()).unwrap());
+    assert_eq!(
+        r_bt8.read("/etc/modules.d/mt7996e"),
+        "mt7996e wed_enable=1\n"
+    );
+
+    let rep_e = run_phase(r_bt8.path(), Phase::Early).unwrap();
+    assert_eq!(rep_e.end_schema, 2);
+    let rep_m = run_phase(r_bt8.path(), Phase::Main).unwrap();
+    assert_eq!(rep_m.end_schema, CURRENT_SCHEMA);
+    assert!(rep_m.warnings.is_empty(), "{:?}", rep_m.warnings);
+
+    assert!(!r_bt8.join("/etc/config/pon").exists());
+    assert_eq!(r_bt8.uci("network").get("lan", "ipaddr"), Some("192.168.1.1"));
+    assert_eq!(
+        r_bt8.uci("network").get("globals", "dhcp_default_duid"),
+        Some("00030001ac9e17112233")
+    );
+    assert_eq!(
+        r_bt8.uci("system").get("@system[0]", "compat_version"),
+        Some("1.0")
+    );
+    assert_eq!(
+        r_bt8.uci("system").get("@system[0]", "zram_size_mb"),
+        Some("256")
+    );
+    assert_eq!(
+        r_bt8.uci("cpufreq").get("@cpufreq[0]", "maxfreq"),
+        Some("1800000")
+    );
+    assert_eq!(
+        r_bt8.uci("firewall").get("@defaults[0]", "flow_offloading_hw"),
+        Some("1")
+    );
+    assert!(!r_bt8.join("/etc/sysctl.d/96-g100-conntrack.conf").exists());
+    assert_eq!(
+        r_bt8.read("/etc/modules.d/mt7996e"),
+        "mt7996e wed_enable=1\n"
+    );
+    assert!(r_bt8.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+
+    let bt8_ubm_mtd = "dev:    size   erasesize  name\n\
+                       mtd0: 00200000 00020000 \"bl2\"\n\
+                       mtd1: 07e00000 00020000 \"UBI_DEV\"\n";
+    let r_ubm = TestRoot::new("filogic-bt8-ubm");
+    r_ubm.setup_board("asus,zenwifi-bt8-ubootmod", bt8_ubm_mtd, 1_048_576, 0, "6.1.1");
+    r_ubm.write("/etc/config/system", "config system\n\toption timezone 'UTC'\n");
+    run_phase(r_ubm.path(), Phase::Early).unwrap();
+    assert_eq!(
+        r_ubm.uci("system").get("@system[0]", "compat_version"),
+        Some("1.0")
+    );
+
+    let mt3600_mtd = "dev:    size   erasesize  name\n\
+                      mtd0: 00100000 00020000 \"BL2\"\n\
+                      mtd6: 1d800000 00020000 \"ubi\"\n";
+    let r_mt = TestRoot::new("filogic-gl-mt3600be");
+    r_mt.setup_board("glinet,gl-mt3600be", mt3600_mtd, 524_288, 0, "6.1.1");
+    r_mt.write("/etc/modules.d/mt7996e", "mt7996e\n");
+    r_mt.write("/etc/config/system", "config system\n\toption timezone 'UTC'\n");
+    r_mt.write(
+        "/etc/config/network",
+        "config globals 'globals'\n\n\
+         config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n\n\
+         config interface 'wan'\n\toption device 'eth0'\n\toption proto 'dhcp'\n",
+    );
+    r_mt.write(
+        "/etc/config/cpufreq",
+        "config cpufreq\n\toption governor 'schedutil'\n\toption maxfreq '2000000'\n",
+    );
+    r_mt.write_exec("/etc/init.d/zram", "#!/bin/sh\n");
+    r_mt.mkdir("/etc/sysctl.d");
+    r_mt.write("/sys/class/net/eth0/type", "1\n");
+    r_mt.write("/sys/class/net/eth0/address", "94:83:c4:aa:bb:cc\n");
+
+    assert!(!preinit_mru(r_mt.path()).unwrap());
+    run_phase(r_mt.path(), Phase::Early).unwrap();
+    let rep_mt = run_phase(r_mt.path(), Phase::Main).unwrap();
+    assert_eq!(rep_mt.end_schema, CURRENT_SCHEMA);
+    assert!(rep_mt.warnings.is_empty(), "{:?}", rep_mt.warnings);
+    assert_eq!(
+        r_mt.uci("network").get("globals", "dhcp_default_duid"),
+        Some("000300019483c4aabbcc")
+    );
+    assert_eq!(
+        r_mt.uci("system").get("@system[0]", "compat_version"),
+        Some("1.0")
+    );
+    assert_eq!(
+        r_mt.uci("system").get("@system[0]", "zram_size_mb"),
+        Some("192")
+    );
+    assert_eq!(
+        r_mt.uci("cpufreq").get("@cpufreq[0]", "maxfreq"),
+        Some("2000000")
+    );
+    assert_eq!(r_mt.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+    assert!(r_mt.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+    assert!(!r_mt.join("/etc/config/pon").exists());
+    let rep_mt2 = run_phase(r_mt.path(), Phase::Main).unwrap();
+    assert_eq!(rep_mt2.start_schema, CURRENT_SCHEMA);
+    assert!(rep_mt2.warnings.is_empty());
+}
+
+#[test]
+fn nanopi_r6s_and_r5s_migration_preserves_rockchip_freqs_sets_sw_flowtable_and_skips_zte_guards() {
+    for (board_compat, soc_compat, max_khz, wan_dev, ram_kb) in [
+        (
+            "friendlyarm,nanopi-r6s",
+            "rockchip,rk3588s",
+            "2400000",
+            "eth1",
+            "8192000",
+        ),
+        (
+            "friendlyarm,nanopi-r6c",
+            "rockchip,rk3588s",
+            "2400000",
+            "eth0",
+            "4096000",
+        ),
+        (
+            "friendlyarm,nanopi-r5s",
+            "rockchip,rk3568",
+            "2000000",
+            "eth0",
+            "4096000",
+        ),
+    ] {
+        let root = TestRoot::new(board_compat.replace(',', "_").as_str());
+        root.write("/tmp/sysinfo/board_name", &format!("{board_compat}\n"));
+        root.write_bytes(
+            "/proc/device-tree/compatible",
+            format!("{board_compat}\0{soc_compat}\0").as_bytes(),
+        );
+        root.write(
+            "/proc/meminfo",
+            &format!("MemTotal:       {ram_kb} kB\nMemAvailable:   {ram_kb} kB\n"),
+        );
+        root.write("/etc/zwrt_version", "6.1.1\n");
+        root.write(
+            "/etc/config/system",
+            "config system\n\toption hostname 'FerroOS-NanoPi'\n",
+        );
+        root.write(
+            "/etc/config/network",
+            &format!(
+                "config globals 'globals'\n\n\
+                 config interface 'lan'\n\toption device 'br-lan'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n\n\
+                 config interface 'wan'\n\toption device '{wan_dev}'\n\toption proto 'dhcp'\n"
+            ),
+        );
+        root.write(
+            "/etc/config/cpufreq",
+            &format!(
+                "config cpufreq\n\toption governor 'schedutil'\n\toption minfreq '408000'\n\toption maxfreq '{max_khz}'\n"
+            ),
+        );
+        root.write(
+            "/etc/config/firewall",
+            "config defaults\n\toption syn_flood '1'\n",
+        );
+        root.write("/etc/sysctl.d/.keep", "");
+        root.write(&format!("/sys/class/net/{wan_dev}/type"), "1\n");
+        root.write(
+            &format!("/sys/class/net/{wan_dev}/address"),
+            "00:11:22:33:44:55\n",
+        );
+
+        root.write("/etc/modules.d/mt7996e", "mt7996e\n");
+        assert!(!preinit_mru(root.path()).unwrap());
+        assert_eq!(root.read("/etc/modules.d/mt7996e"), "mt7996e\n");
+
+        let st0 = status(root.path()).unwrap();
+        assert_eq!(st0.board, board_compat);
+        assert!(!st0.is_g100);
+
+        let rep_early = run_phase(root.path(), Phase::Early).unwrap();
+        assert_eq!(rep_early.end_schema, 2);
+        let rep_main = run_phase(root.path(), Phase::Main).unwrap();
+        assert_eq!(rep_main.end_schema, CURRENT_SCHEMA);
+
+        assert_eq!(
+            root.uci("system").get("@system[0]", "compat_version"),
+            Some("1.0")
+        );
+
+        let cf = root.uci("cpufreq");
+        assert_eq!(cf.get("@cpufreq[0]", "maxfreq"), Some(max_khz));
+        assert_eq!(cf.get("@cpufreq[0]", "governor"), Some("schedutil"));
+
+        assert!(!root.join("/etc/sysctl.d/96-g100-conntrack.conf").exists());
+        assert!(!root.join("/etc/config/pon").exists());
+        assert_eq!(root.uci("network").get("lan", "ipaddr"), Some("192.168.1.1"));
+        assert_eq!(root.uci("network").get("@globals[0]", "packet_steering"), None);
+
+        let fw = root.uci("firewall");
+        assert_eq!(fw.get("@defaults[0]", "flow_offloading"), Some("1"));
+        assert_eq!(fw.get("@defaults[0]", "flow_offloading_hw"), Some("0"));
+        assert!(root.read("/etc/sysupgrade.conf").contains("/etc/ferro"));
+        assert_eq!(
+            root.uci("network").get("globals", "dhcp_default_duid"),
+            Some("00030001001122334455")
+        );
+
+        let rep2 = run_phase(root.path(), Phase::Main).unwrap();
+        assert_eq!(rep2.start_schema, CURRENT_SCHEMA);
+        assert_eq!(rep2.end_schema, CURRENT_SCHEMA);
+    }
+}

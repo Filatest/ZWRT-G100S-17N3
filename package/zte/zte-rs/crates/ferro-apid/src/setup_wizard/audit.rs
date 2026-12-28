@@ -17,8 +17,18 @@ use super::model::{
     AuditCurrent, AuditReport, OPTIMAL_MIN_DNS_CACHESIZE, RECOMMENDED_DNS_CACHESIZE,
 };
 
-/// Evaluate all 7 diagnostic checks (total 100 points) with strict anti-fake-green scoring.
+/// Evaluate all diagnostic checks (total 100 points) with strict anti-fake-green scoring.
+#[cfg(test)]
 pub(super) fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
+    evaluate_audit_for_board(cur, &BoardCapabilities::g100s_17n3())
+}
+
+/// Board-aware diagnostic scoring engine: skips Wi-Fi checks on wired-only boards (`has_wifi=false`)
+/// and skips Wi-Fi 7 MLO penalties on Wi-Fi 6 boards (`wifi_mlo_supported=false`).
+pub(super) fn evaluate_audit_for_board(
+    cur: &AuditCurrent,
+    board: &BoardCapabilities,
+) -> AuditReport {
     let mut checks: Vec<AuditCheck> = Vec::with_capacity(7);
 
     // 1. Hardware NAT / Optical L2 Bridge Offload + NPU Ready (25 pts)
@@ -149,8 +159,8 @@ pub(super) fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
         });
     }
 
-    // 3. Wi-Fi 7 5GHz 160MHz Bandwidth & High-Power Country Code (15 pts)
-    {
+    // 3. Wi-Fi 5GHz 160MHz Bandwidth & High-Power Country Code (15 pts; skipped on wired-only boards)
+    if board.has_wifi {
         let ht_upper = cur.wifi_5g_htmode.to_ascii_uppercase();
         let is_160 = ht_upper == "EHT160" || ht_upper == "HE160";
         let is_80 = ht_upper == "EHT80" || ht_upper == "HE80" || ht_upper == "VHT80";
@@ -247,8 +257,8 @@ pub(super) fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
         });
     }
 
-    // 4. Wi-Fi 7 MLO & WOE Hardware Offload (10 pts)
-    {
+    // 4. Wi-Fi 7 MLO & WOE Hardware Offload (10 pts; skipped on wired-only and non-MLO Wi-Fi 6 boards)
+    if board.has_wifi && board.wifi_mlo_supported {
         let mlo_blocked = cur.wifi_mlo_supported == Some(false) && !cur.wifi_mlo;
         let mlo_reason = if !cur.wifi_mlo_reason.is_empty() {
             cur.wifi_mlo_reason.clone()
@@ -756,7 +766,24 @@ pub(super) fn evaluate_audit(cur: &AuditCurrent) -> AuditReport {
         });
     }
 
-    let score: u64 = checks.iter().map(|c| c.points).sum::<u64>().min(100);
+    let max_possible: u64 = 25
+        + 15
+        + if board.has_wifi { 15 } else { 0 }
+        + if board.has_wifi && board.wifi_mlo_supported {
+            10
+        } else {
+            0
+        }
+        + 15
+        + 10
+        + 10;
+    let raw_sum: u64 = checks.iter().map(|c| c.points).sum();
+    let score: u64 = if max_possible == 100 || max_possible == 0 {
+        raw_sum.min(100)
+    } else {
+        ((raw_sum * 100) + (max_possible / 2)) / max_possible
+    }
+    .min(100);
     let optimal_count = checks.iter().filter(|c| c.status == "optimal").count() as u64;
     let issue_count = (checks.len() as u64).saturating_sub(optimal_count);
 
@@ -830,7 +857,7 @@ pub(super) fn write_audit_mlo_fields(w: &mut JsonWriter, cur: &AuditCurrent) {
 /// to diagnose throughput bottlenecks and compute an honest 0..100 score.
 pub fn handle_setup_audit(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
     let cur = collect_audit_current(sysroot);
-    let report = evaluate_audit(&cur);
+    let report = evaluate_audit_for_board(&cur, board);
     let setup_completed = is_setup_completed(sysroot);
 
     let has_any_source = cur.has_network_uci

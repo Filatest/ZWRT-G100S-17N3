@@ -1203,6 +1203,9 @@ pub(crate) fn run_uci_commit_network() -> Result<(), String> {
 }
 
 fn flush_wan_npu_flows_live(board: &BoardCapabilities, extra_wans: &[String]) -> String {
+    if !board.is_zte() || !Path::new(zte_sys::uapi_npu::ZTE_NPU_CTL_DEV_PATH).exists() {
+        return "not_applicable".to_string();
+    }
     let fs_ops = RealTopologyFs::new();
     let ctl = LinuxNpuCtl::new();
     let mut targets: Vec<&str> = vec!["wan"];

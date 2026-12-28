@@ -140,13 +140,18 @@ pub fn optical_bus_routing(board: &BoardProfile) -> OpticalRouting {
 
 /// Derive exact Wi-Fi caldata extraction and firmware path routing for a board.
 pub fn caldata_routing(board: &BoardProfile) -> CaldataRouting {
+    let target_eeprom_path = if board.wifi.eeprom_file.is_empty() {
+        String::new()
+    } else {
+        format!("/lib/firmware/{}", board.wifi.eeprom_file)
+    };
     CaldataRouting {
         chipset: board.wifi.chipset,
         pci_id: board.wifi.pci_id,
         mtd_partition: board.flash.wlan_mtd,
         paramtag_partition: board.flash.paramtag_mtd,
         caldata_source: board.wifi.caldata_source,
-        target_eeprom_path: format!("/lib/firmware/{}", board.wifi.eeprom_file),
+        target_eeprom_path,
         woe_supported: board.wifi.woe_supported,
         woe_tcf_supported: board.wifi.woe_tcf_supported,
         mlo_supported: board.wifi.mlo_supported,

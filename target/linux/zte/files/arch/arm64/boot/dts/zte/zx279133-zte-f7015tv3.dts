@@ -70,6 +70,20 @@
 	};
 };
 
+/*
+ * Cap CPU frequency ceiling at 1200 MHz (500..1200 MHz) matching FerroOS
+ * thermal/OPP safety invariants; disable 1300/1400 MHz overclock OPPs.
+ */
+&cpu_opp_table {
+	opp-1300000000 {
+		status = "disabled";
+	};
+
+	opp-1400000000 {
+		status = "disabled";
+	};
+};
+
 /* OEM vid=1 pad settings for optical I2C and PON burst enable. */
 &pinctrl {
 	zte,pad-cfg = <0x58 0x228420a2>, <0x6c 0x228a2890>;
@@ -91,6 +105,9 @@
 };
 
 &mdio0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
+
 	/* Inherited from F7005MV3; F7015 reset wiring is not independently proven. */
 	reset-gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;

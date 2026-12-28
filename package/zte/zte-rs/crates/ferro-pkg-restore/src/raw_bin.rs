@@ -13,19 +13,39 @@ use ferro_common::sha256::{sha256_file, sha256_hex_eq};
 use crate::readiness::SystemOps;
 use crate::state::resolve_sysroot;
 
+const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
-/// Verify that `path` starts with a valid 64-byte ELF64 little-endian AArch64 (`EM_AARCH64`) header.
-pub fn verify_elf64_aarch64(path: &Path) -> Result<(), String> {
+/// Expected ELF `e_machine` for the running target architecture (`EM_X86_64` on x86_64, `EM_AARCH64` on ARM64).
+pub const fn native_elf_machine() -> u16 {
+    if cfg!(target_arch = "x86_64") {
+        EM_X86_64
+    } else {
+        EM_AARCH64
+    }
+}
+
+/// Verify that `path` starts with a valid 64-byte ELF64 little-endian header matching `expected_machine`.
+pub fn verify_elf64_for_machine(path: &Path, expected_machine: u16) -> Result<(), String> {
     let mut hdr = [0u8; 64];
     File::open(path)
         .and_then(|mut f| f.read_exact(&mut hdr))
         .map_err(|e| format!("failed reading ELF header of {}: {e}", path.display()))?;
-    verify_elf64_aarch64_header(&hdr)
+    verify_elf64_header_for_machine(&hdr, expected_machine)
 }
 
-/// Pure header validator for unit tests and file inspection.
-pub fn verify_elf64_aarch64_header(hdr: &[u8]) -> Result<(), String> {
+/// Verify that `path` starts with a valid ELF64 little-endian header for the running host architecture.
+pub fn verify_elf64_native(path: &Path) -> Result<(), String> {
+    verify_elf64_for_machine(path, native_elf_machine())
+}
+
+/// Verify that `path` starts with a valid 64-byte ELF64 little-endian AArch64 (`EM_AARCH64`) header.
+pub fn verify_elf64_aarch64(path: &Path) -> Result<(), String> {
+    verify_elf64_for_machine(path, EM_AARCH64)
+}
+
+/// Pure header validator for any ELF64 little-endian `e_machine`.
+pub fn verify_elf64_header_for_machine(hdr: &[u8], expected_machine: u16) -> Result<(), String> {
     if hdr.len() < 20 {
         return Err("file too short for ELF64 header".to_string());
     }
@@ -39,10 +59,20 @@ pub fn verify_elf64_aarch64_header(hdr: &[u8]) -> Result<(), String> {
         return Err(format!("expected ELFDATA2LSB (1), got {}", hdr[5]));
     }
     let machine = u16::from_le_bytes([hdr[18], hdr[19]]);
-    if machine != EM_AARCH64 {
-        return Err(format!("expected EM_AARCH64 ({EM_AARCH64}), got {machine}"));
+    if machine != expected_machine {
+        let label = match expected_machine {
+            EM_X86_64 => "EM_X86_64",
+            EM_AARCH64 => "EM_AARCH64",
+            _ => "expected ELF machine",
+        };
+        return Err(format!("expected {label} ({expected_machine}), got {machine}"));
     }
     Ok(())
+}
+
+/// Pure header validator for unit tests and file inspection (`EM_AARCH64`).
+pub fn verify_elf64_aarch64_header(hdr: &[u8]) -> Result<(), String> {
+    verify_elf64_header_for_machine(hdr, EM_AARCH64)
 }
 
 /// Render a clean procd init script for `mihomo` pointing to `bin_path` (`/usr/bin/mihomo` or `/usr/sbin/mihomo`).
@@ -170,12 +200,12 @@ pub fn verify_and_repair_raw_assets(
         entry.path = actual_abs.clone();
         let disk_path = resolve_sysroot(sysroot, &actual_abs);
 
-        if let Err(e) = verify_elf64_aarch64(&disk_path) {
+        if let Err(e) = verify_elf64_native(&disk_path) {
             entry.status = "corrupted".to_string();
             entry.skip_reason = Some(e.clone());
             outcome
                 .logs
-                .push(format!("raw binary '{}' failed ELF64 aarch64 check: {e}", entry.id));
+                .push(format!("raw binary '{}' failed ELF64 native arch check: {e}", entry.id));
             continue;
         }
 

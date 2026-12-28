@@ -62,7 +62,7 @@ pub fn patch_mt7996e_mru(env: &Env) -> Result<bool, String> {
 /// Preinit entry (`91_zte_mru`): prepare `/etc/modules.d/mt7996e` before `kmodloader`.
 /// Never mutates `/etc/config/ferroos` or `/etc/config/system`.
 pub fn run_preinit_mru(env: &Env, schema_version: u32) -> Result<bool, String> {
-    if !env.is_g100_board() {
+    if !env.has_mt7996_wifi7() {
         return Ok(false);
     }
     if schema_version >= 12 {
@@ -82,8 +82,17 @@ pub fn run_preinit_mru(env: &Env, schema_version: u32) -> Result<bool, String> {
 /// Commits and readback-verifies `pon` BEFORE unlinking `/etc/config/zte-pon` or deleting
 /// the `network` mirror! Never overwrites non-empty `pon.main.*` fields.
 pub fn step_s01_pon_legacy_consolidate(env: &Env) -> Result<(), String> {
+    if env.is_taurus_board() || env.is_rockchip_board() {
+        // Realtek Taurus uses `rtl9617c-pon-control`; Rockchip has no PON hardware.
+        return Ok(());
+    }
     let has_pon_cfg = env.exists("/etc/config/pon");
     let has_legacy_file = env.exists("/etc/config/zte-pon");
+    // Realtek Taurus uses `rtl9617c-pon-control` rather than ZTE's `/etc/config/zte-pon`,
+    // so never fabricate an empty ZTE `/etc/config/pon` on Taurus boards.
+    if env.is_realtek_taurus_board() && !has_pon_cfg && !has_legacy_file {
+        return Ok(());
+    }
     if !has_pon_cfg && !has_legacy_file && !env.has_pon_hardware() {
         return Ok(());
     }
@@ -412,11 +421,112 @@ pub fn step_s02_duid_ll_from_factory(env: &Env) -> Result<(), String> {
 
 /// Compute target hardware `compat_version` (`3.0` / `1.0` / `2.0`) from live `/proc/mtd` + DT.
 pub fn compute_compat_version(env: &Env) -> Option<&'static str> {
-    if !env.is_g100_board() {
+    if env.is_rockchip_board() {
+        return Some("1.0");
+    }
+    if env.is_filogic_wifi7_board() {
+        let mtd = env.read_to_string("/proc/mtd").unwrap_or_default();
+        let board = env.board_name().to_ascii_lowercase();
+        let compats = env.dt_compatibles();
+        let is_board = |id: &str| {
+            board == id || compats.iter().any(|c| c.eq_ignore_ascii_case(id))
+        };
+        let has_mtd_part = |name: &str| {
+            let suffix = format!("\"{name}\"");
+            mtd.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("mtd") && t.ends_with(&suffix)
+            })
+        };
+        if is_board("asus,zenwifi-bt8-ubootmod") || is_board("asus_zenwifi-bt8-ubootmod") {
+            return (!has_mtd_part("Bootloader")).then_some("1.0");
+        }
+        if is_board("asus,zenwifi-bt8") || is_board("asus_zenwifi-bt8") {
+            return (has_mtd_part("UBI_DEV") && !has_mtd_part("bl2")).then_some("1.0");
+        }
+        if is_board("glinet,gl-mt3600be") || is_board("glinet_gl-mt3600be") {
+            return has_mtd_part("ubi").then_some("1.0");
+        }
+        return None;
+    }
+    if env.is_filogic_830_board() {
+        return Some("1.0");
+    }
+    if env.is_taurus_board() {
+        let mtd = env.read_to_string("/proc/mtd").unwrap_or_default();
+        for line in mtd.lines() {
+            let trimmed = line.trim();
+            let Some((dev, rest)) = trimmed.split_once(':') else {
+                continue;
+            };
+            if !dev.starts_with("mtd")
+                || !dev[3..].bytes().all(|b| b.is_ascii_digit())
+                || dev.len() <= 3
+            {
+                continue;
+            }
+            let Some(size_hex) = rest.split_whitespace().next() else {
+                continue;
+            };
+            let Ok(size) = u64::from_str_radix(size_hex, 16) else {
+                continue;
+            };
+            if (trimmed.ends_with("\"ubi_device\"") || trimmed.ends_with("\"ubi\""))
+                && size >= 0x0f00_0000
+            {
+                return Some("1.0");
+            }
+        }
+        return None;
+    }
+    if env.is_zx279132_board() {
+        let mtd = env.read_to_string("/proc/mtd").unwrap_or_default();
+        let mut has_kernel_12m = false;
+        let mut has_rootfs_104m = false;
+        let mut has_data_125m = false;
+        let mut has_rescue = false;
+        for line in mtd.lines() {
+            let trimmed = line.trim();
+            let Some((dev, rest)) = trimmed.split_once(':') else {
+                continue;
+            };
+            if !dev.starts_with("mtd")
+                || !dev[3..].bytes().all(|b| b.is_ascii_digit())
+                || dev.len() <= 3
+            {
+                continue;
+            }
+            let mut parts = rest.split_whitespace();
+            let Some(size_hex) = parts.next() else {
+                continue;
+            };
+            if !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if trimmed.ends_with("\"kernel\"") && size_hex.eq_ignore_ascii_case("00c00000") {
+                has_kernel_12m = true;
+            } else if trimmed.ends_with("\"rootfs\"") && size_hex.eq_ignore_ascii_case("06800000") {
+                has_rootfs_104m = true;
+            } else if trimmed.ends_with("\"rootfs_data\"")
+                && size_hex.eq_ignore_ascii_case("07d00000")
+            {
+                has_data_125m = true;
+            } else if trimmed.ends_with("\"rescue\"") {
+                has_rescue = true;
+            }
+        }
+        return if !has_rescue && has_kernel_12m && has_rootfs_104m && has_data_125m {
+            Some("1.0")
+        } else {
+            None
+        };
+    }
+    if !env.is_ferro_onu_board() {
         return None;
     }
     let mtd = env.read_to_string("/proc/mtd").unwrap_or_default();
     let mut has_ubi_1c00 = false;
+    let mut has_ubi_0e60 = false;
     let mut has_rescue_0100 = false;
     let mut has_any_ubi = false;
 
@@ -440,10 +550,27 @@ pub fn compute_compat_version(env: &Env) -> Option<&'static str> {
             has_any_ubi = true;
             if size_hex.eq_ignore_ascii_case("1c000000") {
                 has_ubi_1c00 = true;
+            } else if size_hex.eq_ignore_ascii_case("0e600000") {
+                has_ubi_0e60 = true;
             }
         } else if trimmed.ends_with("\"rescue\"") && size_hex.eq_ignore_ascii_case("01000000") {
             has_rescue_0100 = true;
         }
+    }
+
+    if env.is_g7715v5() {
+        return if has_any_ubi && !has_rescue_0100 {
+            Some("1.0")
+        } else {
+            None
+        };
+    }
+    if env.is_f7015tv3_board() {
+        return if has_ubi_0e60 && !has_rescue_0100 {
+            Some("1.0")
+        } else {
+            None
+        };
     }
 
     if has_ubi_1c00 && has_rescue_0100 {

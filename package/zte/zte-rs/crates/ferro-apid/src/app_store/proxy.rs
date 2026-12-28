@@ -375,7 +375,26 @@ fn validate_sub_payload(app: &str, payload: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_elf64_aarch64(bytes: &[u8]) -> Result<(), String> {
+const ELF_MACHINE_X86_64: u16 = 62;
+const ELF_MACHINE_AARCH64: u16 = 183;
+
+const fn native_elf_machine() -> u16 {
+    if cfg!(target_arch = "x86_64") {
+        ELF_MACHINE_X86_64
+    } else {
+        ELF_MACHINE_AARCH64
+    }
+}
+
+const fn mihomo_native_arch() -> &'static str {
+    if cfg!(target_arch = "x86_64") {
+        "amd64"
+    } else {
+        "arm64"
+    }
+}
+
+fn verify_elf64_for_machine(bytes: &[u8], expected_machine: u16) -> Result<(), String> {
     if bytes.len() < 20 {
         return Err("二进制文件头过短，不是有效的 ELF 文件".to_string());
     }
@@ -386,12 +405,26 @@ fn verify_elf64_aarch64(bytes: &[u8]) -> Result<(), String> {
         return Err("校验失败：非 ELF64 小端格式二进制".to_string());
     }
     let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
-    if e_machine != 183 {
+    if e_machine != expected_machine {
+        let arch_label = match expected_machine {
+            ELF_MACHINE_X86_64 => "x86_64 (amd64)",
+            ELF_MACHINE_AARCH64 => "ARM64 (aarch64)",
+            _ => "目标",
+        };
         return Err(format!(
-            "校验失败：非 ARM64 (aarch64) 架构（e_machine={e_machine}，期望 183）"
+            "校验失败：非 {arch_label} 架构（e_machine={e_machine}，期望 {expected_machine}）"
         ));
     }
     Ok(())
+}
+
+fn verify_elf64_native(bytes: &[u8]) -> Result<(), String> {
+    verify_elf64_for_machine(bytes, native_elf_machine())
+}
+
+#[cfg(test)]
+fn verify_elf64_aarch64(bytes: &[u8]) -> Result<(), String> {
+    verify_elf64_for_machine(bytes, ELF_MACHINE_AARCH64)
 }
 
 fn is_valid_release_tag(tag: &str) -> bool {
@@ -445,14 +478,20 @@ fn parse_sha256_checksums(text: &str, filename: &str) -> Option<String> {
 }
 
 fn parse_mihomo_release_json_assets(json_str: &str) -> Option<MihomoRelease> {
+    parse_mihomo_release_json_assets_for_arch(json_str, mihomo_native_arch())
+}
+
+fn parse_mihomo_release_json_assets_for_arch(json_str: &str, arch: &str) -> Option<MihomoRelease> {
     let root = JsonParser::parse(json_str)?;
     let tag = root.get("tag_name").and_then(|v| v.as_str())?.trim();
     if !is_valid_release_tag(tag) {
         return None;
     }
+    let prefix = format!("mihomo-linux-{arch}-");
     let assets = root.get("assets").and_then(|v| v.as_arr())?;
     let mut compat: Option<MihomoAsset> = None;
     let mut std_a: Option<MihomoAsset> = None;
+    let mut v1_a: Option<MihomoAsset> = None;
     let mut fallback: Option<MihomoAsset> = None;
     let mut checksum_urls: Vec<String> = Vec::new();
     for a in assets {
@@ -479,7 +518,7 @@ fn parse_mihomo_release_json_assets(json_str: &str) -> Option<MihomoRelease> {
             continue;
         }
         if !name.ends_with(".gz")
-            || !name.starts_with("mihomo-linux-arm64-")
+            || !name.starts_with(&prefix)
             || lower.contains("gvisor")
             || name.contains("cgo")
             || name.contains("go120")
@@ -496,16 +535,25 @@ fn parse_mihomo_release_json_assets(json_str: &str) -> Option<MihomoRelease> {
             url: url.to_string(),
             sha256,
         };
-        if name == format!("mihomo-linux-arm64-compatible-{tag}.gz") {
+        if name == format!("mihomo-linux-{arch}-compatible-{tag}.gz") {
             compat = Some(item);
-        } else if name == format!("mihomo-linux-arm64-{tag}.gz") {
+        } else if name == format!("mihomo-linux-{arch}-v1-{tag}.gz") {
+            v1_a = Some(item);
+        } else if name == format!("mihomo-linux-{arch}-{tag}.gz") {
             std_a = Some(item);
         } else if fallback.is_none() {
             fallback = Some(item);
         }
     }
     let mut out = Vec::new();
-    for item in [std_a, compat, fallback].into_iter().flatten() {
+    // On x86_64 (amd64), prefer `compatible` / `v1` first so QEMU default CPUs and
+    // older mini PCs without AVX2 boot cleanly; on arm64 keep standard-first order.
+    let ordered = if arch == "amd64" {
+        [compat, v1_a, std_a, fallback]
+    } else {
+        [std_a, compat, v1_a, fallback]
+    };
+    for item in ordered.into_iter().flatten() {
         if !out.iter().any(|x: &MihomoAsset| x.url == item.url) {
             out.push(item);
         }
@@ -1055,10 +1103,19 @@ fn resolve_mihomo_release(
     }
     // A mirror may carry release files but not the API. These candidates still
     // require a matching SHA-256 entry before a download can be installed.
-    let assets = [
-        format!("mihomo-linux-arm64-{tag}.gz"),
-        format!("mihomo-linux-arm64-compatible-{tag}.gz"),
-    ].into_iter().map(|name| MihomoAsset {
+    let arch = mihomo_native_arch();
+    let candidate_names: [String; 2] = if arch == "amd64" {
+        [
+            format!("mihomo-linux-amd64-compatible-{tag}.gz"),
+            format!("mihomo-linux-amd64-{tag}.gz"),
+        ]
+    } else {
+        [
+            format!("mihomo-linux-arm64-{tag}.gz"),
+            format!("mihomo-linux-arm64-compatible-{tag}.gz"),
+        ]
+    };
+    let assets = candidate_names.into_iter().map(|name| MihomoAsset {
         url: format!("{MIHOMO_RELEASE_BASE}/download/{tag}/{name}"),
         name,
         sha256: None,
@@ -4039,6 +4096,22 @@ mod tests {
         assert_eq!(tag, "v1.19.15");
         assert!(urls[0].ends_with("mihomo-linux-arm64-v1.19.15.gz"));
         assert!(urls[1].ends_with("mihomo-linux-arm64-compatible-v1.19.15.gz"));
+
+        // ELF64 x86_64 binary verification + amd64 release asset selection (compatible -> v1 -> std)
+        assert!(verify_elf64_for_machine(&x86_elf, ELF_MACHINE_X86_64).is_ok());
+        assert!(verify_elf64_for_machine(&good_elf, ELF_MACHINE_X86_64).is_err());
+        let amd64_rel = r#"{"tag_name":"v1.19.15","assets":[
+            {"name":"mihomo-linux-arm64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-arm64-v1.19.15.gz"},
+            {"name":"mihomo-linux-amd64-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-amd64-v1.19.15.gz"},
+            {"name":"mihomo-linux-amd64-v1-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-amd64-v1-v1.19.15.gz"},
+            {"name":"mihomo-linux-amd64-compatible-v1.19.15.gz","browser_download_url":"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.15/mihomo-linux-amd64-compatible-v1.19.15.gz"}
+        ]}"#;
+        let (xtag, xassets, _) =
+            parse_mihomo_release_json_assets_for_arch(amd64_rel, "amd64").expect("parse amd64");
+        assert_eq!(xtag, "v1.19.15");
+        assert_eq!(xassets[0].name, "mihomo-linux-amd64-compatible-v1.19.15.gz");
+        assert_eq!(xassets[1].name, "mihomo-linux-amd64-v1-v1.19.15.gz");
+        assert_eq!(xassets[2].name, "mihomo-linux-amd64-v1.19.15.gz");
     }
 
     #[test]

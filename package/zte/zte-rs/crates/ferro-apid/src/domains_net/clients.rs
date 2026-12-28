@@ -3493,7 +3493,7 @@ mod tests {
 
         fs::write(
             sys.join("tmp/dhcp.leases"),
-            "1798059986 90:b9:42:a6:d8:8e 192.168.10.20 FTTRSub_G2760 *\n\
+            "1798059986 02:00:00:00:27:60 192.168.10.20 FTTRSub_G2760 *\n\
              1798059986 aa:bb:cc:dd:ee:22 192.168.10.21 MeshSub_AP *\n\
              1798059986 00:11:22:33:44:55 192.168.10.50 Mac *\n",
         )
@@ -3501,7 +3501,7 @@ mod tests {
         fs::write(
             sys.join("proc/net/arp"),
             "IP address       HW type     Flags       HW address            Mask     Device\n\
-             192.168.10.20    0x1         0x2         90:b9:42:a6:d8:8e     *        br-lan\n\
+             192.168.10.20    0x1         0x2         02:00:00:00:27:60     *        br-lan\n\
              192.168.10.21    0x1         0x2         aa:bb:cc:dd:ee:22     *        br-lan\n\
              192.168.10.50    0x1         0x2         00:11:22:33:44:55     *        br-lan\n",
         )
@@ -3509,7 +3509,7 @@ mod tests {
         fs::write(
             sys.join("tmp/zmesh_nodes.json"),
             r#"{"count":3,"nodes":[
-              {"node_id":"fttr-g2760","al_mac":"90:b9:42:a6:d8:8e","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_port":"fttr0","role":"agent","enrolled":true,"online":true,"clients":[{"mac":"ea:08:a1:c2:45:36","ip":"192.168.10.60","conn_type":"wifi","band":"5G","signal":-51}]},
+              {"node_id":"fttr-g2760","al_mac":"02:00:00:00:27:60","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_port":"fttr0","role":"agent","enrolled":true,"online":true,"clients":[{"mac":"ea:08:a1:c2:45:36","ip":"192.168.10.60","conn_type":"wifi","band":"5G","signal":-51}]},
               {"node_id":"eth-mesh","al_mac":"aa:bb:cc:dd:ee:22","model":"G1612-C","proto_id":"easymesh","backhaul_port":"lan2","role":"agent","managed":true,"online":true,"clients":[]},
               {"node_id":"unmanaged-peer","al_mac":"00:11:22:33:44:55","model":"ForeignAP","proto_id":"easymesh","backhaul_port":"lan1","role":"agent","managed":false,"online":true,"clients":[]}
             ]}"#,
@@ -3520,7 +3520,7 @@ mod tests {
         let hw = Mutex::new(HwRateSlotManager::new());
         let (clients, _) = collect_clients(Some(&sys), &tx, &hw);
 
-        let fttr = clients.iter().find(|c| c.mac == "90:b9:42:a6:d8:8e").unwrap();
+        let fttr = clients.iter().find(|c| c.mac == "02:00:00:00:27:60").unwrap();
         assert!(fttr.is_mesh_node);
         assert_eq!(fttr.mesh_node_model, "ZXEN G2760");
         assert_eq!(fttr.mesh_node_role, "agent");

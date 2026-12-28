@@ -43,7 +43,10 @@ fn probe_get(call: impl FnOnce(&mut ZteNpuFlowOpReq) -> std::io::Result<i32>) ->
     }
 }
 
-fn flow_op_available(sysroot: Option<&Path>) -> Option<bool> {
+fn flow_op_available(sysroot: Option<&Path>, board: &BoardCapabilities) -> Option<bool> {
+    if !board.is_zte() {
+        return Some(false);
+    }
     if sysroot.is_some() || cfg!(test) || !cfg!(target_os = "linux") {
         return None;
     }
@@ -70,12 +73,26 @@ pub(crate) fn get(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResp
     let mut w = JsonWriter::with_capacity(960);
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.kv_str("npu_backend", board.npu_backend);
     w.kv_bool("configuration_available", defaults.is_some());
     for key in ["flow_offloading", "flow_offloading_tunnels", XFRM] {
         w.kv_bool(key, defaults.is_some_and(|d| enabled(d, key)));
     }
-    crate::live_hw::write_npu_summary(&mut w, sysroot);
-    match flow_op_available(sysroot) {
+    crate::live_hw::write_npu_summary_for_board(&mut w, sysroot, Some(board.crypto_backend));
+    if board.is_mtk_wed() {
+        let mtk = crate::snapshot::read_mtk_wed_stats(sysroot);
+        w.key_obj("mtk_wed");
+        w.kv_bool("ppe_present", mtk.ppe_present);
+        w.kv_u64("ppe_count", mtk.ppe_count as u64);
+        w.kv_u64("ppe_bind_entries", mtk.ppe_bind_entries as u64);
+        w.kv_bool("wed_present", mtk.wed_present);
+        w.kv_bool("wed_enabled", mtk.wed_enabled);
+        w.kv_u64("wed_count", mtk.wed_count as u64);
+        w.kv_u64("wed_tx_packets", mtk.wed_tx_packets);
+        w.kv_u64("wed_rx_packets", mtk.wed_rx_packets);
+        w.end_obj();
+    }
+    match flow_op_available(sysroot, board) {
         Some(supported) => w.kv_bool("flow_op_available", supported),
         None => w.kv_null("flow_op_available"),
     }

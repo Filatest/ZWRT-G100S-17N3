@@ -13,11 +13,27 @@ use ferro_common::tar::{TarEntryKind, TarReader};
 use crate::sysinfo::normalize_board;
 
 const FIT_HARD_LIMIT_BYTES: u64 = 15 * 1024 * 1024; // 15_728_640
+const SYZYGY_FIT_HARD_LIMIT_BYTES: u64 = 11 * 1024 * 1024 + 512 * 1024; // 12_058_624 (11.5 MiB)
 const MAGIC_FIT: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
 const MAGIC_SQUASHFS: [u8; 4] = [0x68, 0x73, 0x71, 0x73];
+const MAGIC_UBI: [u8; 4] = [0x55, 0x42, 0x49, 0x23]; // "UBI#" for Syzygy ubinize-rootfs-tar
 const MAX_RELEASE_BYTES: u64 = 16 * 1024;
 const MAX_SIG_BYTES: u64 = 4 * 1024;
 const MAX_CONTROL_BYTES: usize = 4096;
+
+fn is_syzygy_dual_ubi_board(board: Option<&str>) -> bool {
+    board
+        .map(normalize_board)
+        .is_some_and(|b| matches!(b.as_str(), "zte,g7615" | "zte,g7615a"))
+}
+
+fn fit_hard_limit_for_board(board: Option<&str>) -> u64 {
+    if is_syzygy_dual_ubi_board(board) {
+        SYZYGY_FIT_HARD_LIMIT_BYTES
+    } else {
+        FIT_HARD_LIMIT_BYTES
+    }
+}
 
 fn expected_board_dir(board: &str) -> Result<String, String> {
     let norm = normalize_board(board);
@@ -25,6 +41,9 @@ fn expected_board_dir(board: &str) -> Result<String, String> {
         "zte,g100p-17n3-256m" => Ok("zte_g100p-17n3-256m".to_string()),
         "zte,g100p-17n6" => Ok("zte_g100p-17n6".to_string()),
         "zte,g100s-17n3" => Ok("zte_g100s-17n3".to_string()),
+        "zte,g7615" => Ok("zte_g7615".to_string()),
+        "zte,g7615a" => Ok("zte_g7615a".to_string()),
+        "zte,g7715v5" => Ok("zte_g7715v5".to_string()),
         other => Ok(other.replace(',', "_")),
     }
 }
@@ -49,6 +68,8 @@ pub fn inspect_image_impl(
         .map_err(|e| format!("failed to open firmware image '{}': {e}", image.display()))?;
     let mut reader = TarReader::new(file);
 
+    let fit_limit = fit_hard_limit_for_board(board);
+    let allow_ubi_root = is_syzygy_dual_ubi_board(board);
     let expected_prefix = match board {
         Some(b) if !b.trim().is_empty() => Some(format!("sysupgrade-{}/", expected_board_dir(b)?)),
         _ => None,
@@ -148,9 +169,9 @@ pub fn inspect_image_impl(
                 control_text = Some(trimmed.to_string());
             }
             "kernel" => {
-                if size == 0 || size > FIT_HARD_LIMIT_BYTES {
+                if size == 0 || size > fit_limit {
                     return Err(format!(
-                        "kernel size {size} out of bounds (1..={FIT_HARD_LIMIT_BYTES})"
+                        "kernel size {size} out of bounds (1..={fit_limit})"
                     ));
                 }
                 let out_path = extract_dir.map(|d| d.join("kernel"));
@@ -170,10 +191,15 @@ pub fn inspect_image_impl(
                 }
                 let out_path = extract_dir.map(|d| d.join("root"));
                 let (magic, sha) = stream_hash_and_maybe_write(&mut entry, size, out_path.as_deref())?;
-                if magic != MAGIC_SQUASHFS {
+                let magic_ok = magic == MAGIC_SQUASHFS || (allow_ubi_root && magic == MAGIC_UBI);
+                if !magic_ok {
                     return Err(format!(
-                        "invalid root magic {:02x}{:02x}{:02x}{:02x} (expected 68737173)",
-                        magic[0], magic[1], magic[2], magic[3]
+                        "invalid root magic {:02x}{:02x}{:02x}{:02x} (expected 68737173{})",
+                        magic[0],
+                        magic[1],
+                        magic[2],
+                        magic[3],
+                        if allow_ubi_root { " or 55424923" } else { "" }
                     ));
                 }
                 root_size = Some(size);

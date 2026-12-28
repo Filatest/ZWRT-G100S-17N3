@@ -32,8 +32,9 @@ define Build/Compile
 endef
 
 define Package/zte-wlan-caldata/install
-	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/lib/preinit
 	$(LN) zte-core $(1)/usr/sbin/zte-wlan-caldata
+	$(INSTALL_DATA) ./files/86_zte_wlan_caldata $(1)/lib/preinit/86_zte_wlan_caldata
 endef
 
 $(eval $(call BuildPackage,zte-wlan-caldata))

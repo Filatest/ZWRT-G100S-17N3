@@ -1042,7 +1042,7 @@ int zte_parse_paramtag_buf(const uint8_t *buf, size_t len,
 
 	/*
 	 * On boards like F7005MV3, tag 512 holds the real 12-char PON SN
-	 * (e.g. ZTEGD73D3507) while tag 2176/2177 hold unprogrammed OEM
+	 * (e.g. ZTEG12345678) while tag 2176/2177 hold unprogrammed OEM
 	 * placeholders (RCOM / 5FD11090). Align vendor_id/vssn with SN.
 	 */
 	if (is_valid_gpon_sn12(out->sn) &&

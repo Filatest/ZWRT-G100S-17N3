@@ -53,6 +53,7 @@ pub struct MigrationStatus {
     pub current_firmware: String,
     pub board: String,
     pub is_g100: bool,
+    pub is_realtek_taurus: bool,
 }
 
 impl MigrationStatus {
@@ -77,6 +78,10 @@ impl MigrationStatus {
             ),
             ("board".to_string(), JsonValue::Str(self.board.clone())),
             ("is_g100".to_string(), JsonValue::Bool(self.is_g100)),
+            (
+                "is_realtek_taurus".to_string(),
+                JsonValue::Bool(self.is_realtek_taurus),
+            ),
         ])
     }
 }
@@ -245,6 +250,7 @@ pub fn status(root: &Path) -> Result<MigrationStatus, String> {
         current_firmware,
         board: env.board_name(),
         is_g100: env.is_g100_board(),
+        is_realtek_taurus: env.is_realtek_taurus_board(),
     })
 }
 

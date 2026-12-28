@@ -12,6 +12,7 @@ Covers:
 from pathlib import Path
 import hashlib
 import importlib.util
+import os
 import re
 import unittest
 from unittest import mock
@@ -21,9 +22,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FERRO_DOCS = REPO_ROOT / "docs" / "ferroos"
-EXTERNAL_MANIFEST = Path(
-    "/Users/heroicus/ChatGPT/光猫优化/firmware/FerroOS-G100-v3.3.0/release/G100SP-17N3-256M.manifest"
-)
+EXTERNAL_MANIFEST = Path(os.environ.get("FERRO_EXTERNAL_MANIFEST", ""))
 
 CANONICAL_64_LUCI_PACKAGES = {
     "luci",

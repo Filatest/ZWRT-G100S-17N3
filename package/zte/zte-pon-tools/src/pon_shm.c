@@ -183,12 +183,18 @@ static void shm_discover_hwmon_paths(struct zte_pond_shm_engine *eng)
 		snprintf(tpath, sizeof(tpath), "/sys/class/hwmon/%s/temp1_input", de->d_name);
 		if (!shm_read_line(npath, hname, sizeof(hname)) || stat(tpath, &sb) != 0)
 			continue;
-		if (strcmp(hname, "zx279133_pvt") == 0)
+		if (strcmp(hname, "zx279133_pvt") == 0 || strcmp(hname, "zx279132_pvt") == 0)
 			snprintf(eng->hwmon_cpu, sizeof(eng->hwmon_cpu), "%s", tpath);
-		else if (strcmp(hname, "mt7996_phy0.0") == 0)
+		else if (strcmp(hname, "mt7996_phy0.0") == 0 || strcmp(hname, "mt7915_phy0") == 0)
 			snprintf(eng->hwmon_w24, sizeof(eng->hwmon_w24), "%s", tpath);
-		else if (strcmp(hname, "mt7996_phy0.1") == 0)
+		else if (strcmp(hname, "mt7996_phy0.1") == 0 || strcmp(hname, "mt7915_phy1") == 0)
 			snprintf(eng->hwmon_w5, sizeof(eng->hwmon_w5), "%s", tpath);
+		else if (strcmp(hname, "ath12k_hwmon") == 0) {
+			if (!eng->hwmon_w24[0])
+				snprintf(eng->hwmon_w24, sizeof(eng->hwmon_w24), "%s", tpath);
+			else if (!eng->hwmon_w5[0])
+				snprintf(eng->hwmon_w5, sizeof(eng->hwmon_w5), "%s", tpath);
+		}
 	}
 	closedir(dir);
 }

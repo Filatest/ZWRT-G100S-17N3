@@ -9,8 +9,10 @@ pub mod ports;
 
 pub use boards::{
     BoardProfile, FlashLayout, OpticalBusSpec, PortRole, PortSpec, PortSpeed, SocFamily,
-    ThermalCpuSpec, WifiSpec, ALL_BOARDS, BOARD_F7715TV3, BOARD_G100P_17N3_256M, BOARD_G100P_17N6,
-    BOARD_G100S_17N3, BOARD_G7615V2, BOARD_G7615_132, BOARD_G7715V5,
+    ThermalCpuSpec, WifiSpec, ALL_BOARDS, BOARD_F7015TV3, BOARD_F7715TV3, BOARD_G100P_17N3_256M,
+    BOARD_G100P_17N6, BOARD_G100S_17N3, BOARD_G7615A_132, BOARD_G7615V2, BOARD_G7615_132,
+    BOARD_G7715V5, BOARD_TIANYI_TYFCA1_2P5G, BOARD_YOUHUA_PT1500_H01, BOARD_YOUHUA_PT1500_H10,
+    BOARD_YOUHUA_PT1570_H10_CT, BOARD_YOUHUA_PT1570_H10_CU, BOARD_YOUHUA_PT1570_R10_4GE,
 };
 pub use cli::{
     render_all_boards_json, render_board_json, render_opp_json, render_ports_json, run_cli,
@@ -21,7 +23,8 @@ pub use detect::{
 };
 pub use opp::{
     clamp_safe_cpu_mhz, classify_temp_c, opp_table_for_board, safe_opps_for_board,
-    validate_cpu_freq_mhz, CpuOppPoint, ThermalStatus, ZX279132_OPP_TABLE, ZX279133_OPP_TABLE,
+    validate_cpu_freq_mhz, CpuOppPoint, ThermalStatus, TAURUS_RTL9607DM_OPP_TABLE,
+    TAURUS_RTL9617C_OPP_TABLE, ZX279132_OPP_TABLE, ZX279133_OPP_TABLE,
 };
 pub use ports::{
     caldata_routing, external_ports, optical_bus_routing, validate_lan_wan_split, CaldataRouting,
@@ -98,6 +101,39 @@ mod tests {
         let g7615 = find_board("zte,g7615").expect("g7615 zx279132");
         assert_eq!(g7615.soc, SocFamily::Zx279132);
         assert_eq!(g7615.soc.cpu_cores(), 4);
+
+        let f7015 = find_board("zte,f7015tv3").expect("f7015tv3");
+        assert_eq!(f7015.board_vid, 1);
+        assert_eq!(f7015.soc, SocFamily::Zx279133);
+        assert_eq!(f7015.ram_mb, 512);
+        assert_eq!(f7015.flash.flash_mb, 256);
+        assert_eq!(f7015.flash.ubi_mb, 230);
+        assert_eq!(f7015.flash.kernel_mb, 16);
+        assert_eq!(
+            (f7015.flash.kernel_offset, f7015.flash.ubi_offset),
+            (0x0090_0000, 0x0190_0000)
+        );
+        assert_eq!(f7015.flash.compat_version, "1.0");
+        assert!(!f7015.has_wifi());
+        assert!(!f7015.has_fttr_miniolt());
+        assert!(f7015.has_pon());
+        assert!(!f7015.has_usb2 && !f7015.has_usb3);
+        assert_eq!(f7015.wifi.chipset, "none");
+        assert_eq!(f7015.optical.upstream_bosa_chip, "GN28L97");
+        assert_eq!(f7015.thermal_cpu.max_cpu_mhz, 1200);
+        assert_eq!(f7015.port("lan1").unwrap().max_speed, PortSpeed::Mbps2500);
+        assert_eq!(f7015.port("lan2").unwrap().max_speed, PortSpeed::Mbps1000);
+        assert_eq!(f7015.port("lan3").unwrap().max_speed, PortSpeed::Mbps1000);
+        assert_eq!(f7015.port("lan4").unwrap().max_speed, PortSpeed::Mbps1000);
+        assert!(f7015.port("lan5").is_none());
+        assert!(f7015.port("pon").is_some());
+        assert_eq!(caldata_routing(f7015).target_eeprom_path, "");
+        assert_eq!(
+            detect_board_from_compat(&["zte,zxhn-f7015tv3".into(), "zte,zx279133".into()])
+                .expect("f7015tv3 alias")
+                .compatible,
+            "zte,f7015tv3"
+        );
     }
 
     #[test]
@@ -230,5 +266,59 @@ mod tests {
             map.set_role(b, p, PortRole::Wan).unwrap();
         }
         assert!(map.validate().is_err(), "zero LAN ports must fail validation");
+    }
+
+    #[test]
+    fn realtek_taurus_siblings_pt1500_pt1570_tyfca1_profiles_and_opp() {
+        let pt1500_h10 = find_board("youhua,pt1500-h10-2p5g").expect("pt1500-h10");
+        assert_eq!(pt1500_h10.soc, SocFamily::RealtekRtl9617c);
+        assert_eq!(pt1500_h10.soc.cpu_cores(), 4);
+        assert!(!pt1500_h10.has_wifi());
+        assert!(!pt1500_h10.has_usb2 && !pt1500_h10.has_usb3);
+        assert!(!pt1500_h10.has_fttr_miniolt());
+        assert_eq!(pt1500_h10.port("pon0").unwrap().max_speed, PortSpeed::Mbps10000);
+        assert_eq!(pt1500_h10.port("lan1").unwrap().max_speed, PortSpeed::Mbps2500);
+        assert_eq!(pt1500_h10.default_lan_ports().len(), 4);
+        assert_eq!(caldata_routing(pt1500_h10).target_eeprom_path, "");
+        assert!(validate_cpu_freq_mhz(pt1500_h10, 1200).is_ok());
+
+        let pt1500_h01 = find_board("youhua,pt1500-h01-2p5g").expect("pt1500-h01");
+        assert!(!pt1500_h01.has_wifi());
+        assert_eq!(pt1500_h01.compatible, "youhua,pt1500-h01-2p5g");
+
+        let pt1570_ct = find_board("youhua,pt1570-h10-ct-2p5g").expect("pt1570-h10-ct");
+        assert!(pt1570_ct.has_wifi());
+        assert!(pt1570_ct.has_usb3);
+        assert!(!pt1570_ct.wifi.mlo_supported);
+        assert_eq!(pt1570_ct.wifi.chipset, "RTL8852CE+RTL8192XBE");
+        assert_eq!(pt1570_ct.port("lan1").unwrap().max_speed, PortSpeed::Mbps2500);
+        assert_eq!(pt1570_ct.default_lan_ports().len(), 4);
+
+        let pt1570_cu = find_board("youhua,pt1570-h10-cu-2p5g").expect("pt1570-h10-cu");
+        assert!(pt1570_cu.has_wifi());
+        assert!(pt1570_cu.has_usb3);
+
+        let pt1570_r10 = find_board("youhua,pt1570-r10-4ge").expect("pt1570-r10-4ge");
+        assert!(pt1570_r10.has_wifi());
+        assert!(pt1570_r10.has_usb2 && !pt1570_r10.has_usb3);
+        assert_eq!(pt1570_r10.port("lan1").unwrap().max_speed, PortSpeed::Mbps1000);
+
+        let tyfca1 = find_board("tianyi,tyfca1-2p5g").expect("tyfca1");
+        assert_eq!(tyfca1.soc, SocFamily::RealtekRtl9607dm);
+        assert_eq!(tyfca1.soc.cpu_cores(), 4);
+        assert!(tyfca1.has_wifi());
+        assert!(!tyfca1.has_usb2 && !tyfca1.has_usb3);
+        assert_eq!(tyfca1.port("pon0").unwrap().max_speed, PortSpeed::Mbps2500);
+        assert_eq!(tyfca1.port("lan1").unwrap().max_speed, PortSpeed::Mbps2500);
+        assert_eq!(tyfca1.port("lan2").unwrap().max_speed, PortSpeed::Mbps1000);
+        assert_eq!(tyfca1.default_lan_ports().len(), 2);
+        assert!(tyfca1.port("lan3").is_none());
+        // RTL9607DM enforces 1050 MHz ceiling (1100+ MHz hard lockup)
+        assert!(validate_cpu_freq_mhz(tyfca1, 625).is_ok());
+        assert!(validate_cpu_freq_mhz(tyfca1, 900).is_ok());
+        assert!(validate_cpu_freq_mhz(tyfca1, 1050).is_ok());
+        assert!(validate_cpu_freq_mhz(tyfca1, 1100).is_err());
+        assert!(validate_cpu_freq_mhz(tyfca1, 1200).is_err());
+        assert_eq!(clamp_safe_cpu_mhz(tyfca1, 1200), 1050);
     }
 }

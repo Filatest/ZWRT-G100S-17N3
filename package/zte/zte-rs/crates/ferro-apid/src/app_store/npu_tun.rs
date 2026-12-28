@@ -491,6 +491,9 @@ fn is_v2_unsupported_err(err: &io::Error) -> bool {
 
 fn ioctl_tun_v2(req: &mut ZteNpuTunV2Req, read_only_ok: bool) -> io::Result<()> {
     let dev_path = resolve_path(ZTE_NPU_CTL_DEV_PATH);
+    if !dev_path.exists() {
+        return Err(io::Error::from_raw_os_error(zte_sys::libc_ffi::ENOENT));
+    }
     let dev_s = dev_path.to_string_lossy();
     let fd = if read_only_ok {
         OwnedFd::open(&dev_s, O_RDONLY | O_CLOEXEC, 0)
@@ -728,6 +731,9 @@ pub(super) fn disarm_npu_tun_offload() -> Result<(), String> {
 
 /// Query ZFP4 (`0x0e`) telemetry with `ENOTTY`-only `0x0a` fallback; returns `None` when absent.
 pub(super) fn query_npu_tun_status() -> Option<NpuTunStatus> {
+    if !resolve_path(ZTE_NPU_CTL_DEV_PATH).exists() {
+        return None;
+    }
     let mut req = ZteNpuTunV2Req {
         version: ZTE_NPU_CTL_VERSION,
         op: ZTE_NPU_TUN_V2_OP_GET_STATS,

@@ -9,19 +9,32 @@ use std::sync::{Mutex, OnceLock};
 use zte_sys::libc_ffi::cstr_from_buf;
 use zte_sys::uapi_shm::zte_pon_shm;
 
-use super::cache::{pct_u64, read_line_trimmed};
+use super::cache::pct_u64;
 #[cfg(test)]
 use super::cache::extract_json_value_raw;
 
-pub(super) fn read_device_compat_and_model() -> (String, String) {
-    let mut compat = fs::read("/proc/device-tree/compatible")
+pub(super) fn read_device_compat_and_model_in(sysroot: Option<&Path>) -> (String, String) {
+    let dt_path = crate::snapshot::resolve_in_sysroot(sysroot, "/proc/device-tree/compatible");
+    let mut compat = fs::read(&dt_path)
         .ok()
         .map(|b| cstr_from_buf(&b).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
     if compat.is_empty() {
-        compat = read_line_trimmed("/tmp/sysinfo/board_name").unwrap_or_default();
+        let board_path = crate::snapshot::resolve_in_sysroot(sysroot, "/tmp/sysinfo/board_name");
+        compat = fs::read_to_string(&board_path)
+            .ok()
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
     }
+    let dt_entries: Vec<String> = if compat.is_empty() {
+        Vec::new()
+    } else if dt_path.exists() {
+        vec![compat.clone()]
+    } else {
+        Vec::new()
+    };
     let lc = compat.to_ascii_lowercase();
     let model = if lc.contains("g100s-17n3") {
         "G100S-17N3".to_string()
@@ -29,12 +42,178 @@ pub(super) fn read_device_compat_and_model() -> (String, String) {
         "G100P-17N3".to_string()
     } else if lc.contains("g100p-17n6") {
         "G100P-17N6".to_string()
+    } else if lc.contains("g7715v5") {
+        "G7715V5".to_string()
+    } else if lc.contains("f7015tv3") {
+        "F7015TV3".to_string()
     } else if lc.contains("f7715tv3") {
         "F7715TV3".to_string()
+    } else if lc.contains("g7615v2") {
+        "G7615V2".to_string()
+    } else if lc.contains("g7615a") {
+        "G7615A".to_string()
+    } else if lc.contains("g7615") {
+        "G7615".to_string()
+    } else if lc.contains("bpi-r4-poe") || lc.contains("bpi-r4-2g5") {
+        "Banana Pi BPI-R4 PoE".to_string()
+    } else if lc.contains("bpi-r4") {
+        "Banana Pi BPI-R4".to_string()
+    } else if lc.contains("gl-mt6000") {
+        "GL-MT6000".to_string()
+    } else if lc.contains("redmi-router-ax6000") {
+        "Redmi AX6000".to_string()
+    } else if lc.contains("zenwifi-bt8-ubootmod") {
+        "ZenWiFi BT8 (U-Boot mod)".to_string()
+    } else if lc.contains("zenwifi-bt8") {
+        "ZenWiFi BT8".to_string()
+    } else if lc.contains("gl-mt3600be") {
+        "GL-MT3600BE".to_string()
+    } else if lc.contains("nanopi-r6s") {
+        "NanoPi R6S".to_string()
+    } else if lc.contains("nanopi-r6c") {
+        "NanoPi R6C".to_string()
+    } else if lc.contains("nanopi-r5s") {
+        "NanoPi R5S".to_string()
+    } else if lc.contains("tyfza1-2p5g-asic") || lc.contains("tyfza1_2p5g_asic") {
+        "TYFZA1-2.5G-ASIC".to_string()
+    } else if lc.contains("tyfza1-2p5g") || lc.contains("tyfza1_2p5g") {
+        "TYFZA1-2.5G".to_string()
+    } else if lc.contains("tyfza1-4ge-asic") || lc.contains("tyfza1_4ge_asic") {
+        "TYFZA1-4GE-ASIC".to_string()
+    } else if lc.contains("tyfza1-4ge") || lc.contains("tyfza1_4ge") {
+        "TYFZA1-4GE".to_string()
+    } else if lc.contains("tyfza1") {
+        "TYFZA1-2.5G".to_string()
+    } else if lc.contains("tyfca1") {
+        "TYFCA1-2.5G".to_string()
+    } else if lc.contains("pt1500-h10") {
+        "PT1500-H10".to_string()
+    } else if lc.contains("pt1500-h01") {
+        "PT1500-H01".to_string()
+    } else if lc.contains("pt1570-h10-ct") {
+        "PT1570-H10-CT".to_string()
+    } else if lc.contains("pt1570-h10-cu") {
+        "PT1570-H10-CU".to_string()
+    } else if lc.contains("pt1570-r10") {
+        "PT1570-R10".to_string()
+    } else if lc.contains("rtl9617c") || lc.contains("taurus") {
+        "RTL9617C-Taurus".to_string()
+    } else if zte_ota::board::is_x86_64_sysroot(sysroot, &dt_entries, &compat) {
+        if compat.is_empty() {
+            compat = "x86,generic".to_string();
+        }
+        zte_ota::board::read_dmi_model_string(sysroot)
+            .unwrap_or_else(|| "Generic x86_64".to_string())
     } else {
         compat.clone()
     };
     (compat, model)
+}
+
+pub(super) fn read_device_compat_and_model() -> (String, String) {
+    read_device_compat_and_model_in(None)
+}
+
+/// Read SoC temperature in millidegrees Celsius across Rockchip (`soc-thermal`,
+/// `bigcore0-thermal`, `littlecore-thermal`, `cpu-thermal`), generic `thermal_zone0`,
+/// or x86 hwmon (`coretemp`/`k10temp`).
+pub(crate) fn read_soc_temp_millic_in(sysroot: Option<&Path>) -> Option<i64> {
+    let thermal_dir = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/thermal");
+    if let Ok(rd) = fs::read_dir(&thermal_dir) {
+        let mut fallback: Option<i64> = None;
+        let mut best_prio = 0u8;
+        let mut best_temp: Option<i64> = None;
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(ns) = name.to_str() else {
+                continue;
+            };
+            if !ns.starts_with("thermal_zone") {
+                continue;
+            }
+            let p = ent.path();
+            let Ok(raw_t) = fs::read_to_string(p.join("temp")) else {
+                continue;
+            };
+            let Ok(mdeg) = raw_t.trim().parse::<i64>() else {
+                continue;
+            };
+            if mdeg <= -100_000 || mdeg >= 200_000 {
+                continue;
+            }
+            if ns == "thermal_zone0" && fallback.is_none() {
+                fallback = Some(mdeg);
+            }
+            let ztype = fs::read_to_string(p.join("type"))
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let prio = if ztype.contains("soc-thermal") || ztype == "cpu-thermal" {
+                4
+            } else if ztype.contains("bigcore0") || ztype.contains("package") {
+                3
+            } else if ztype.contains("littlecore") || ztype.contains("cpu") {
+                2
+            } else {
+                1
+            };
+            if prio > best_prio || (prio == best_prio && best_temp.is_none()) {
+                best_prio = prio;
+                best_temp = Some(mdeg);
+            }
+        }
+        if let Some(t) = best_temp {
+            return Some(t);
+        }
+        if let Some(t) = fallback {
+            return Some(t);
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(crate::snapshot::resolve_in_sysroot(
+        sysroot,
+        "/sys/class/thermal/thermal_zone0/temp",
+    )) {
+        if let Ok(mdeg) = raw.trim().parse::<i64>() {
+            if mdeg > -100_000 && mdeg < 200_000 {
+                return Some(mdeg);
+            }
+        }
+    }
+    let hwmon_dir = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/hwmon");
+    if let Ok(rd) = fs::read_dir(&hwmon_dir) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            let name = fs::read_to_string(ent.path().join("name"))
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(
+                name.as_str(),
+                "coretemp" | "k10temp" | "zenpower" | "acpitz" | "x86_pkg_temp"
+            ) {
+                if let Ok(raw) = fs::read_to_string(ent.path().join("temp1_input")) {
+                    if let Ok(mdeg) = raw.trim().parse::<i64>() {
+                        if mdeg > -100_000 && mdeg < 200_000 {
+                            return Some(mdeg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read SoC / CPU package temperature in °C from thermal zones or x86 hwmon (`coretemp`/`k10temp`).
+pub(crate) fn read_soc_temp_c_in(sysroot: Option<&Path>) -> Option<f64> {
+    let mdeg = read_soc_temp_millic_in(sysroot)?;
+    let tenths = if mdeg >= 0 {
+        (mdeg + 50) / 100
+    } else {
+        (mdeg - 50) / 100
+    };
+    Some(tenths as f64 / 10.0)
 }
 
 pub(super) fn read_os_desc() -> String {
@@ -167,10 +346,12 @@ struct CpuTicks {
     valid: bool,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(super) struct CpuPct {
     pub(super) cpu0_pct: u32,
     pub(super) cpu1_pct: u32,
+    pub(super) core_count: u32,
+    pub(super) per_core_pct: Vec<u32>,
     pub(super) total_pct: u32,
     pub(super) sirq_pct: u32,
     pub(super) irq_pct: u32,
@@ -219,8 +400,7 @@ fn calc_busy_pct(prev: &CpuTicks, cur: &CpuTicks) -> u32 {
 #[derive(Default)]
 struct CpuSampleState {
     prev_all: CpuTicks,
-    prev_0: CpuTicks,
-    prev_1: CpuTicks,
+    prev_cores: Vec<CpuTicks>,
     prev_ms: u64,
     last_pct: CpuPct,
     have_pct: bool,
@@ -229,23 +409,28 @@ struct CpuSampleState {
 impl CpuSampleState {
     fn update_from_stat(&mut self, stat_text: &str, now_ms: u64) -> CpuPct {
         if self.prev_all.valid && self.have_pct && now_ms.saturating_sub(self.prev_ms) < 250 {
-            return self.last_pct;
+            return self.last_pct.clone();
         }
         let mut cur_all = CpuTicks::default();
-        let mut cur_0 = CpuTicks::default();
-        let mut cur_1 = CpuTicks::default();
+        let mut cur_cores: Vec<CpuTicks> = Vec::new();
         for line in stat_text.lines() {
             if let Some(r) = line.strip_prefix("cpu ") {
                 if let Some(t) = parse_cpu_ticks(r) {
                     cur_all = t;
                 }
-            } else if let Some(r) = line.strip_prefix("cpu0 ") {
-                if let Some(t) = parse_cpu_ticks(r) {
-                    cur_0 = t;
-                }
-            } else if let Some(r) = line.strip_prefix("cpu1 ") {
-                if let Some(t) = parse_cpu_ticks(r) {
-                    cur_1 = t;
+            } else if let Some(after_cpu) = line.strip_prefix("cpu") {
+                let mut parts = after_cpu.splitn(2, char::is_whitespace);
+                let idx_s = parts.next().unwrap_or("");
+                let rest = parts.next().unwrap_or("");
+                if !idx_s.is_empty() && idx_s.bytes().all(|b| b.is_ascii_digit()) {
+                    if let (Ok(idx), Some(t)) = (idx_s.parse::<usize>(), parse_cpu_ticks(rest)) {
+                        if idx < 128 {
+                            if cur_cores.len() <= idx {
+                                cur_cores.resize(idx + 1, CpuTicks::default());
+                            }
+                            cur_cores[idx] = t;
+                        }
+                    }
                 }
             } else if !line.starts_with("cpu") {
                 break;
@@ -253,17 +438,20 @@ impl CpuSampleState {
         }
         if !cur_all.valid {
             return if self.have_pct {
-                self.last_pct
+                self.last_pct.clone()
             } else {
                 CpuPct::default()
             };
         }
         if !self.prev_all.valid {
             self.prev_all = cur_all;
-            self.prev_0 = cur_0;
-            self.prev_1 = cur_1;
+            self.prev_cores = cur_cores;
             self.prev_ms = now_ms;
-            return CpuPct::default();
+            return CpuPct {
+                core_count: self.prev_cores.len() as u32,
+                per_core_pct: vec![0; self.prev_cores.len()],
+                ..CpuPct::default()
+            };
         }
         let d_usr = cur_all.user.saturating_sub(self.prev_all.user)
             + cur_all.nice.saturating_sub(self.prev_all.nice);
@@ -275,25 +463,38 @@ impl CpuSampleState {
         let d_sirq = cur_all.softirq.saturating_sub(self.prev_all.softirq);
         let d_tot = d_usr + d_sys + d_idle + d_irq + d_sirq;
         if d_tot > 0 {
+            let mut per_core_pct = Vec::with_capacity(cur_cores.len());
+            for (idx, cur) in cur_cores.iter().enumerate() {
+                let prev = self.prev_cores.get(idx).copied().unwrap_or_default();
+                per_core_pct.push(calc_busy_pct(&prev, cur));
+            }
+            let cpu0_pct = per_core_pct.first().copied().unwrap_or(0);
+            let cpu1_pct = per_core_pct.get(1).copied().unwrap_or(0);
+            let core_count = cur_cores.len() as u32;
             self.last_pct = CpuPct {
                 total_pct: pct_u64(d_tot.saturating_sub(d_idle), d_tot),
                 usr_pct: pct_u64(d_usr, d_tot),
                 sys_pct: pct_u64(d_sys, d_tot),
                 irq_pct: pct_u64(d_irq, d_tot),
                 sirq_pct: pct_u64(d_sirq, d_tot),
-                cpu0_pct: calc_busy_pct(&self.prev_0, &cur_0),
-                cpu1_pct: calc_busy_pct(&self.prev_1, &cur_1),
+                cpu0_pct,
+                cpu1_pct,
+                core_count,
+                per_core_pct,
             };
             self.have_pct = true;
             self.prev_all = cur_all;
-            self.prev_0 = cur_0;
-            self.prev_1 = cur_1;
+            self.prev_cores = cur_cores;
             self.prev_ms = now_ms;
         }
         if self.have_pct {
-            self.last_pct
+            self.last_pct.clone()
         } else {
-            CpuPct::default()
+            CpuPct {
+                core_count: self.prev_cores.len() as u32,
+                per_core_pct: vec![0; self.prev_cores.len()],
+                ..CpuPct::default()
+            }
         }
     }
 }
@@ -304,7 +505,7 @@ pub(super) fn sample_cpu_pct(now_ms: u64) -> CpuPct {
     let mut g = mtx.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(text) = fs::read_to_string("/proc/stat") else {
         return if g.have_pct {
-            g.last_pct
+            g.last_pct.clone()
         } else {
             CpuPct::default()
         };
@@ -431,10 +632,16 @@ pub(super) fn read_usb_mount() -> (bool, String, String) {
         let (Some(src), Some(mp_raw)) = (it.next(), it.next()) else {
             continue;
         };
-        if !src.starts_with("/dev/sd") && !src.starts_with("/dev/nvme") {
+        if !src.starts_with("/dev/sd")
+            && !src.starts_with("/dev/nvme")
+            && !src.starts_with("/dev/mmcblk")
+        {
             continue;
         }
         let mp = unescape_mount_path(mp_raw);
+        if src.starts_with("/dev/mmcblk") && !mp.starts_with("/mnt/") {
+            continue;
+        }
         let prio = if mp.starts_with("/mnt/") {
             2
         } else if mp != "/" && mp != "/overlay" {
@@ -476,6 +683,26 @@ mod tests {
         assert_eq!(p.sys_pct, 10);
         assert_eq!(p.irq_pct, 5);
         assert_eq!(p.sirq_pct, 5);
+        assert_eq!(p.core_count, 2);
+        assert_eq!(p.per_core_pct[0], p.cpu0_pct);
+        assert_eq!(p.per_core_pct[1], p.cpu1_pct);
+
+        // Quad-core ZX279132 (cpu0..cpu3) sampling
+        let mut st4 = CpuSampleState::default();
+        let q1 = "cpu  400 0 0 1600 0 0 0 0\n\
+                  cpu0 100 0 0 400 0 0 0 0\n\
+                  cpu1 100 0 0 400 0 0 0 0\n\
+                  cpu2 100 0 0 400 0 0 0 0\n\
+                  cpu3 100 0 0 400 0 0 0 0\n";
+        let q2 = "cpu  500 0 0 1900 0 0 0 0\n\
+                  cpu0 110 0 0 490 0 0 0 0\n\
+                  cpu1 120 0 0 480 0 0 0 0\n\
+                  cpu2 130 0 0 470 0 0 0 0\n\
+                  cpu3 140 0 0 460 0 0 0 0\n";
+        assert_eq!(st4.update_from_stat(q1, 1000).core_count, 4);
+        let p4 = st4.update_from_stat(q2, 2000);
+        assert_eq!(p4.core_count, 4);
+        assert_eq!(p4.per_core_pct[..4], [10, 20, 30, 40]);
 
         assert_eq!(
             parse_zram_mm_stat("8192000 2048000 4194304 0 5000000 0 0"),
@@ -489,5 +716,134 @@ mod tests {
             extract_json_value_raw(stats, "apps"),
             Some(r#"{"available":true,"apps":[{"name":"抖音"}]}"#)
         );
+    }
+
+    #[test]
+    fn quad_core_mt7988a_cpu_delta_tracks_all_four_cores() {
+        let mut st = CpuSampleState::default();
+        let s1 = "\
+cpu  400 0 200 3400 0 0 0 0
+cpu0 100 0 50 850 0 0 0 0
+cpu1 100 0 50 850 0 0 0 0
+cpu2 100 0 50 850 0 0 0 0
+cpu3 100 0 50 850 0 0 0 0
+";
+        let s2 = "\
+cpu  500 0 260 3640 0 0 0 0
+cpu0 110 0 60 930 0 0 0 0
+cpu1 120 0 60 920 0 0 0 0
+cpu2 130 0 70 900 0 0 0 0
+cpu3 140 0 70 890 0 0 0 0
+";
+        let first = st.update_from_stat(s1, 1000);
+        assert_eq!(first.core_count, 4);
+        assert_eq!(first.per_core_pct, vec![0, 0, 0, 0]);
+        let p = st.update_from_stat(s2, 2000);
+        assert_eq!(p.core_count, 4);
+        assert_eq!(p.per_core_pct, vec![20, 30, 50, 60]);
+        assert_eq!(p.cpu0_pct, 20);
+        assert_eq!(p.cpu1_pct, 30);
+        assert_eq!(p.total_pct, 40);
+    }
+
+    #[test]
+    fn x86_64_ncore_cpu_delta_coretemp_hwmon_and_dmi_model() {
+        let mut st = CpuSampleState::default();
+        let s1 = "\
+cpu  400 0 200 3400 0 0 0 0
+cpu0 100 0 50 850 0 0 0 0
+cpu1 100 0 50 850 0 0 0 0
+cpu2 100 0 50 850 0 0 0 0
+cpu3 100 0 50 850 0 0 0 0
+";
+        let s2 = "\
+cpu  500 0 250 3650 0 0 0 0
+cpu0 150 0 50 900 0 0 0 0
+cpu1 120 0 60 920 0 0 0 0
+cpu2 110 0 70 920 0 0 0 0
+cpu3 120 0 70 910 0 0 0 0
+";
+        assert_eq!(st.update_from_stat(s1, 1000).total_pct, 0);
+        let p = st.update_from_stat(s2, 2000);
+        assert_eq!(p.per_core_pct.len(), 4);
+        assert_eq!(p.per_core_pct[0], 50);
+        assert_eq!(p.per_core_pct[1], 30);
+        assert_eq!(p.per_core_pct[2], 30);
+        assert_eq!(p.per_core_pct[3], 40);
+        assert_eq!(p.cpu0_pct, 50);
+        assert_eq!(p.cpu1_pct, 30);
+
+        let dir = std::env::temp_dir().join(format!("ferro_sys_x86_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/class/hwmon/hwmon0")).unwrap();
+        fs::write(dir.join("sys/class/hwmon/hwmon0/name"), "coretemp\n").unwrap();
+        fs::write(dir.join("sys/class/hwmon/hwmon0/temp1_input"), "46500\n").unwrap();
+        fs::create_dir_all(dir.join("sys/devices/virtual/dmi/id")).unwrap();
+        fs::write(dir.join("sys/devices/virtual/dmi/id/sys_vendor"), "Intel Corporation\n").unwrap();
+        fs::write(dir.join("sys/devices/virtual/dmi/id/product_name"), "N100 Mini PC\n").unwrap();
+
+        assert_eq!(read_soc_temp_c_in(Some(&dir)), Some(46.5));
+        let (compat, model) = read_device_compat_and_model_in(Some(&dir));
+        assert_eq!(compat, "x86,generic");
+        assert_eq!(model, "Intel Corporation N100 Mini PC");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn taurus_four_core_cpu_delta_tracks_all_four_a55_cores() {
+        let mut st = CpuSampleState::default();
+        let s1 = "\
+cpu  400 0 200 3400 0 0 0 0
+cpu0 100 0 50 850 0 0 0 0
+cpu1 100 0 50 850 0 0 0 0
+cpu2 100 0 50 850 0 0 0 0
+cpu3 100 0 50 850 0 0 0 0
+";
+        let s2 = "\
+cpu  500 0 250 3650 0 0 0 0
+cpu0 140 0 60 890 0 0 0 0
+cpu1 120 0 60 910 0 0 0 0
+cpu2 110 0 60 920 0 0 0 0
+cpu3 130 0 70 930 0 0 0 0
+";
+        let _ = st.update_from_stat(s1, 1000);
+        let p = st.update_from_stat(s2, 2000);
+        assert_eq!(p.core_count, 4);
+        assert_eq!(p.cpu0_pct, p.per_core_pct[0]);
+        assert_eq!(p.cpu1_pct, p.per_core_pct[1]);
+        assert!(p.per_core_pct[0] > p.per_core_pct[2]);
+        assert!(p.per_core_pct[3] > 0);
+        assert_eq!(p.total_pct, 38); // 150 / 400 = 37.5 -> rounded 38%
+    }
+
+    #[test]
+    fn rk3588s_8core_cpu_delta_and_rockchip_thermal_zones() {
+        let mut st = CpuSampleState::default();
+        let mut s1 = String::from("cpu  800 0 400 6800 0 0 0 0\n");
+        let mut s2 = String::from("cpu  960 0 480 7360 0 0 0 0\n");
+        for i in 0..8 {
+            s1.push_str(&format!("cpu{i} 100 0 50 850 0 0 0 0\n"));
+            s2.push_str(&format!("cpu{i} 120 0 60 920 0 0 0 0\n"));
+        }
+        let first = st.update_from_stat(&s1, 1000);
+        assert_eq!(first.core_count, 8);
+        let p = st.update_from_stat(&s2, 2000);
+        assert_eq!(p.core_count, 8);
+        assert_eq!(p.per_core_pct.len(), 8);
+        assert!(p.per_core_pct.iter().all(|&c| c == 30));
+        assert_eq!(p.total_pct, 30);
+
+        let dir = std::env::temp_dir().join(format!("ferro_sys_rk_therm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/class/thermal/thermal_zone0")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/thermal/thermal_zone1")).unwrap();
+        fs::write(dir.join("sys/class/thermal/thermal_zone0/type"), "gpu-thermal\n").unwrap();
+        fs::write(dir.join("sys/class/thermal/thermal_zone0/temp"), "36000\n").unwrap();
+        fs::write(dir.join("sys/class/thermal/thermal_zone1/type"), "soc-thermal\n").unwrap();
+        fs::write(dir.join("sys/class/thermal/thermal_zone1/temp"), "45700\n").unwrap();
+        assert_eq!(read_soc_temp_millic_in(Some(&dir)), Some(45_700));
+        assert_eq!(read_soc_temp_c_in(Some(&dir)), Some(45.7));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -142,9 +142,9 @@ limactl shell zwrt-build tar -C ~/g100-out -cf - . | tar -xf -
 cp -a release /private/tmp/g100-unsigned
 # 用 Mac venv（PyNaCl 1.6.2）对三镜像逐个内嵌签名 descriptor
 SEC=$HOME/.zwrt-keys/release-current.sec
-PUB=/Users/heroicus/ChatGPT/光猫优化/ZWRT-310/package/zte/zte-core/files/usr/share/zte-ota/keys/release-current.pub
+PUB=<repo-root>/package/zte/zte-core/files/usr/share/zte-ota/keys/release-current.pub
 PY=/private/tmp/otavenv/bin/python
-SIGN=/Users/heroicus/ChatGPT/光猫优化/ZWRT-310/tools/g100s-17n3/sign-ota-release.py
+SIGN=<repo-root>/tools/g100s-17n3/sign-ota-release.py
 for name in G100SP-17N3-512M G100SP-17N3-256M G100SP-17N6-512M; do
   "$PY" "$SIGN" image "/private/tmp/g100-unsigned/$name-sysupgrade.bin" \
     "/private/tmp/g100-signed/3.1.0/$name-sysupgrade.bin" \
@@ -181,12 +181,12 @@ FerroOS 3.1.0 更新：
 • 合入发版前独立审计的额外修复；版本 3.1.0，release_sequence 310。
 EOF
 EXP=$(python3 -c 'import time; print(int(time.time())+365*86400)')
-"$PY" /Users/heroicus/ChatGPT/光猫优化/ZWRT-310/tools/g100s-17n3/gen-ota-manifest.py \
+"$PY" <repo-root>/tools/g100s-17n3/gen-ota-manifest.py \
   --signed --release-dir . --tag v3.1.0 --public "$PUB" --secret "$SEC" --backend pynacl \
   --build-id "$RELEASE_SHA" --sequence 310 --expires-at "$EXP" --channel stable \
   --notes-file /private/tmp/g100-signed/notes-3.1.0.txt --output /private/tmp/g100-signed/ota/latest.json
 # 验证（独立一次）
-"$PY" /Users/heroicus/ChatGPT/光猫优化/ZWRT-310/tools/g100s-17n3/gen-ota-manifest.py \
+"$PY" <repo-root>/tools/g100s-17n3/gen-ota-manifest.py \
   --verify /private/tmp/g100-signed/ota/latest.json --signed --public "$PUB"
 ```
 

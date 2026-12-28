@@ -10,13 +10,14 @@ const count = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString('en-US')
 export function createNpuPanel(ctx, initial, readOnly) {
   const ring = createRing('硬件转发率', ['mint']);
   const flows = h('span'), bttl = h('strong'), errors = h('span'), capacity = h('strong');
+  const flowLbl = h('b', null, 'ZCAM 硬件流表'), secLbl = h('b', null, 'BTTL SEC');
   const capability = h('span', { class: 'badge', title: '0x0f FLOW_OP' });
   const status = h('span', { class: 'npu-mode', 'aria-live': 'polite' });
   const toggle = h('input', { class: 'apple-switch', type: 'checkbox', role: 'switch',
     'aria-label': 'NPU 隧道加速', 'data-mutates-hw': 'true', disabled: true });
-  const item = (label, value, extra) => h('div', { class: 'npu-counter' }, h('b', null, label), value, extra);
+  const item = (lblNode, value, extra) => h('div', { class: 'npu-counter' }, lblNode, value, extra);
   const body = h('div', { class: 'npu-instruments' },
-    ring.el, item('ZCAM 硬件流表', capacity, flows), item('BTTL SEC', bttl, errors),
+    ring.el, item(flowLbl, capacity, flows), item(secLbl, bttl, errors),
     h('label', { class: 'npu-switch' },
       h('span', null, h('b', null, 'NPU 隧道加速'), h('span', null, 'IPsec · XFRM 软件流表'), status), toggle));
   const panel = renderCard(
@@ -30,6 +31,18 @@ export function createNpuPanel(ctx, initial, readOnly) {
   const replay = () => readOnly || ctx.api.isReplayMode?.() || ctx.store.getState().viewMode === 'replay';
   function paint() {
     const d = data || {};
+    const caps = ctx?.board?.capabilities || {};
+    const npuBackend = String(d.npu_backend || caps.npu_backend || 'zx279133');
+    const cryptoBackend = String(d.crypto_backend || caps.crypto_backend || 'bttl_sec');
+    flowLbl.textContent = npuBackend === 'mtk_wed' ? 'MTK PPE / WED'
+      : npuBackend === 'rtl9617c_pe' ? 'RTL9617C PE 流表'
+      : npuBackend === 'software_flowtable' ? 'Linux 流表卸载'
+      : 'ZCAM 硬件流表';
+    secLbl.textContent = cryptoBackend === 'aes_ni' ? 'AES-NI 硬解'
+      : cryptoBackend === 'armv8_ce' ? 'ARMv8-CE 硬解'
+      : cryptoBackend === 'rtl9617c_pe_ipsec' ? 'PE IPsec 硬解'
+      : cryptoBackend === 'software' ? '软件加密'
+      : 'BTTL SEC';
     const configured = typeof d.flow_offloading_xfrm === 'boolean' && d.configuration_available !== false;
     const on = configured && d.flow_offloading_xfrm;
     const blocked = !on && (!d.flow_offloading || d.flow_offloading_tunnels === false);
@@ -40,11 +53,19 @@ export function createNpuPanel(ctx, initial, readOnly) {
       : pending ? '等待确认' : on ? '已开启' : !d.flow_offloading ? '请先开启软件流量卸载'
       : blocked ? '隧道流表已停用' : '已关闭';
     const ready = d.flowtable_present !== false && !d.flowtable_warming && d.flowtable_total > 0;
-    const pct = ready ? offloadPercent(d.flowtable_hw, d.flowtable_total) : null;
+    const pct = ready ? offloadPercent(npuBackend === 'software_flowtable' ? (d.flowtable_sw ?? d.flowtable_hw) : d.flowtable_hw, d.flowtable_total) : null;
     ring.update(pct);
-    capacity.textContent = d.zcam_used == null || !d.zcam_capacity ? '—' : d.zcam_used + ' / ' + d.zcam_capacity;
-    flows.textContent = d.zcam_ready === false ? '硬件未就绪' : pct == null ? '等待转发样本'
-      : '硬件转发 ' + d.flowtable_hw + ' / ' + d.flowtable_total;
+    if (npuBackend === 'mtk_wed' && d.mtk_wed) {
+      capacity.textContent = `${count(d.mtk_wed.ppe_bind_entries)} 条`;
+      flows.textContent = d.mtk_wed.wed_enabled ? 'WED 无线卸载已启用' : 'PPE 硬件流表在线';
+    } else if (npuBackend === 'software_flowtable') {
+      capacity.textContent = d.flowtable_total ? `${count(d.flowtable_sw ?? 0)} / ${count(d.flowtable_total)}` : '—';
+      flows.textContent = 'nf_flowtable 软件卸载';
+    } else {
+      capacity.textContent = d.zcam_used == null || !d.zcam_capacity ? '—' : d.zcam_used + ' / ' + d.zcam_capacity;
+      flows.textContent = d.zcam_ready === false ? '硬件未就绪' : pct == null ? '等待转发样本'
+        : '硬件转发 ' + d.flowtable_hw + ' / ' + d.flowtable_total;
+    }
     bttl.textContent = d.bttl_hw_packets == null ? '—' : count(d.bttl_hw_packets) + ' 包';
     errors.textContent = [d.bttl_active ? '硬解在线' : d.bttl_present ? '待命' : d.bttl_present === false ? '未启用' : '未采集',
       d.bttl_hw_errors == null ? '' : count(d.bttl_hw_errors) + ' 错'].filter(Boolean).join(' · ');

@@ -2093,4 +2093,66 @@ vps: #3, ESTABLISHED, IKEv2, cccc_i* dddd_r
     assert!(st.get_str("failover_reason").is_some_and(|s| !s.is_empty()));
 }
 
+#[test]
+fn group7_realtek_taurus_armv8_ce_and_pe_ipsec_status_without_zte_sec() {
+    let root = TempSysroot::new("taurus-ipsec");
+    let mut cfg = IpsecGwConfig::default();
+    cfg.enabled = true;
+    cfg.server_v4 = Some("203.0.113.10".to_string());
+    cfg.psk = "taurus-secret".to_string();
+    save_config(root.path(), &cfg).unwrap();
+
+    // Zero /dev/zx279133-sec, zero /sys/kernel/debug/zx279133-ipsec/stats
+    assert!(!root.exists("/dev/zx279133-sec"));
+    assert!(!root.exists("/sys/kernel/debug/zx279133-ipsec/stats"));
+
+    // 1. ARMv8 CE backend (standard Cortex-A55 AES-GCM CE in /proc/crypto)
+    root.write(
+        "/proc/crypto",
+        "name         : gcm(aes)\ndriver       : gcm-aes-ce\npriority     : 300\n",
+    );
+    assert_eq!(detect_crypto_backend(root.path()), "armv8_ce");
+
+    let runner = MockCmdRunner::new();
+    runner.set_output(
+        "swanctl --list-sas",
+        CmdOutput {
+            code: 0,
+            stdout: "\
+ferro-ipsec-gw: #1, ESTABLISHED, IKEv2, aaaa_i bbbb_r*
+  local  '198.51.100.2[4500]'
+  remote '203.0.113.10[4500]'
+  ferro-ipsec-gw: #2, reqid 1, INSTALLED, TUNNEL, ESP:AES_GCM_16-256
+    installed 120s ago, rekeying in 3000s
+    in  c1234567, 1048576 bytes, 1024 packets
+    out c7654321, 524288 bytes, 512 packets
+"
+            .to_string(),
+            stderr: String::new(),
+        },
+    );
+    let st_ce = status_json_with(root.path(), &runner).unwrap();
+    assert_eq!(st_ce.get_str("crypto_backend"), Some("armv8_ce"));
+    assert_eq!(st_ce.get_bool("hw_enabled"), Some(true));
+    assert_eq!(st_ce.get_u64("hw_packets"), Some(1536));
+    assert_eq!(st_ce.get_u64("hw_bytes"), Some(1_572_864));
+    assert_eq!(st_ce.get_bool("tunnel_up"), Some(true));
+    // Public IPs still redacted
+    let summary_ce = st_ce.get_str("sa_summary").unwrap_or("");
+    assert!(!summary_ce.contains("203.0.113.10"), "{summary_ce}");
+    assert!(summary_ce.contains("203.0.*.*"), "{summary_ce}");
+
+    // 2. Realtek Taurus PE IPsec offload armed (`crypto_owned=1` / `crypto_armed=1`)
+    root.write(
+        "/sys/kernel/rtl9617c_pe/pe0/stats",
+        "state=running\ncrypto_owned=1\ncrypto_armed=1\ncrypto_ops=88420\ncrypto_errs=3\n",
+    );
+    assert_eq!(detect_crypto_backend(root.path()), "rtl9617c_pe_ipsec");
+    let st_pe = status_json_with(root.path(), &runner).unwrap();
+    assert_eq!(st_pe.get_str("crypto_backend"), Some("rtl9617c_pe_ipsec"));
+    assert_eq!(st_pe.get_bool("hw_enabled"), Some(true));
+    assert_eq!(st_pe.get_u64("hw_packets"), Some(88_420));
+    assert_eq!(st_pe.get_u64("hw_errors"), Some(3));
+}
+
 

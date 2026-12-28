@@ -933,7 +933,14 @@ fn verify_boot_invariants(
                     .is_some_and(|opts| opts.split(',').any(|s| s == "rw"))
         })
     };
-    if !mounted("/overlay", "ubifs") || !mounted("/", "overlay") {
+    let overlay_ok = if device.flash_topology == crate::board::FlashTopology::FitSysupgrade {
+        mounted("/overlay", "f2fs")
+            || mounted("/overlay", "ext4")
+            || mounted("/overlay", "ubifs")
+    } else {
+        mounted("/overlay", "ubifs")
+    };
+    if !overlay_ok || !mounted("/", "overlay") {
         return Err("新系统的配置存储区未正常挂载".into());
     }
     if keep

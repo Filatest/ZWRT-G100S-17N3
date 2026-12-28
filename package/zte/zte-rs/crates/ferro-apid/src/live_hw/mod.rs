@@ -12,6 +12,7 @@ mod network;
 mod pon;
 mod sqm;
 mod system;
+pub mod taurus;
 mod wireless;
 
 pub use cache::{
@@ -20,12 +21,15 @@ pub use cache::{
     run_cmd_capture_timeout_with_stdin, shrink_idle_live_caches, TTL_LOWLAT_STATUS_MS,
     TTL_NPU_STATUS_MS, TTL_PON_HOME_MS, TTL_SQM_STATUS_MS, TTL_WIFI7_STATUS_MS,
 };
-pub(crate) use home::write_npu_summary;
+#[cfg(test)]
+pub(crate) use home::collect_sysfs_ports;
+pub(crate) use home::write_npu_summary_for_board;
 pub use home::{
     enrich_blackbox_raw_o1, fetch_pon_home_json, read_conntrack_total,
     read_flowtable_summary_with_fallback, FlowtableSummary,
 };
 pub use memory::MemoryLayout;
+pub(crate) use network::blackbox_primary_wan;
 pub use network::{
     export_wan_history_json, fetch_ip_neighbors, fetch_latency_radar_json, fetch_live_iface_addrs,
     fetch_npu_offload_summary, fetch_npu_status_json, is_valid_sfp_combo_mode,
@@ -41,6 +45,7 @@ pub use sqm::{
     LIVE_APP_TTL_MS,
 };
 pub use system::fs_avail_bytes;
+pub(crate) use system::read_soc_temp_millic_in;
 pub use wireless::{
     fetch_bridge_wired_fdb, fetch_live_wifi_bands, fetch_mru_status_json,
     fetch_wifi7_status_json, fetch_wifi_clients_map, format_wired_port_label, LiveWifiBand,

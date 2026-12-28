@@ -354,6 +354,27 @@ fn query_radio_survey(
 }
 
 pub fn handle_wireless_spectrum(sysroot: Option<&Path>, board: &BoardCapabilities) -> HttpResponse {
+    if !board.has_wifi {
+        let mut receipt = build_read_receipt(
+            board,
+            true,
+            HwProgrammed::NotApplicable,
+            "board has no wireless hardware (wired-only)",
+        );
+        receipt.support = crate::receipt::SupportLevel::Unsupported;
+        let mut w = JsonWriter::with_capacity(384);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("has_wifi", false);
+        w.kv_bool("supported", false);
+        w.kv_str("telemetry_state", "unsupported");
+        w.key_arr("channels");
+        w.end_arr();
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
     let radios: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-device").collect();
     let ifaces: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-iface").collect();

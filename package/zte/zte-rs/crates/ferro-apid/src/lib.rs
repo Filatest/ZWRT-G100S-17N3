@@ -20,6 +20,7 @@ pub mod ddnsto;
 pub mod device_id;
 pub mod domains_net;
 pub mod domains_ops;
+pub mod ferro_vault;
 pub mod gateway_opt;
 pub mod http;
 pub mod ikuai_ctrl;

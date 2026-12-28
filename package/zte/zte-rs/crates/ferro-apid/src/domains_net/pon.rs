@@ -45,14 +45,25 @@ fn is_plausible_json_container(s: &str) -> bool {
 pub fn has_pon_hardware_node(sysroot: Option<&Path>) -> bool {
     let dev_node = resolve_in_sysroot(sysroot, "/dev/zte-pon");
     let net_pon = resolve_in_sysroot(sysroot, "/sys/class/net/pon");
+    let net_pon0 = resolve_in_sysroot(sysroot, "/sys/class/net/pon0");
     let dbg_pon = resolve_in_sysroot(sysroot, "/sys/kernel/debug/zx279133_pon");
-    if dev_node.exists() || net_pon.exists() || dbg_pon.exists() {
+    let dbg_rtk_pon = resolve_in_sysroot(sysroot, "/sys/kernel/debug/rtl9617c_pon");
+    if dev_node.exists()
+        || net_pon.exists()
+        || net_pon0.exists()
+        || dbg_pon.exists()
+        || dbg_rtk_pon.exists()
+        || crate::live_hw::taurus::has_taurus_pon_node(sysroot)
+    {
         return true;
     }
     if PON_DT_CANDIDATE_DIRS
         .iter()
         .any(|p| resolve_in_sysroot(sysroot, p).exists())
     {
+        return true;
+    }
+    if resolve_in_sysroot(sysroot, "/etc/config/rtl9617c_pon").exists() {
         return true;
     }
     let mut uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/pon"));
@@ -79,12 +90,22 @@ const PON_DT_CANDIDATE_DIRS: &[&str] = &[
     "/sys/firmware/devicetree/base/soc/nppt@19000000/pon",
     "/proc/device-tree/soc/ethernet@19000000/pon",
     "/proc/device-tree/soc/nppt@19000000/pon",
+    "/sys/firmware/devicetree/base/pon",
+    "/proc/device-tree/pon",
 ];
 
 fn detect_pon_capabilities(
     sysroot: Option<&Path>,
     sec: Option<&UciSection>,
 ) -> (bool, bool, Vec<&'static str>) {
+    if crate::live_hw::taurus::has_taurus_pon_node(sysroot)
+        && !resolve_in_sysroot(sysroot, "/dev/zte-pon").exists()
+        && !PON_DT_CANDIDATE_DIRS
+            .iter()
+            .any(|p| resolve_in_sysroot(sysroot, p).is_dir())
+    {
+        return crate::live_hw::taurus::detect_taurus_pon_capabilities(sysroot);
+    }
     let dt_dir = PON_DT_CANDIDATE_DIRS
         .iter()
         .map(|p| resolve_in_sysroot(sysroot, p))
@@ -229,12 +250,24 @@ pub fn handle_wan_pon_get(
     let persisted = load_tsv_map(&tx_state_dir.join("pon_state.tsv"));
     let sec = uci
         .iter()
-        .find(|s| s.name == "main")
+        .find(|s| s.name == "main" || s.name == "pon")
         .or_else(|| uci.first());
-    let pon_hw = has_pon_hardware_node(sysroot);
-    let runtime_json = fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/zte_pon_status.json")).ok();
-    let live_pon = crate::live_hw::fetch_pon_detail(sysroot);
+    let is_taurus = board.is_realtek_taurus()
+        || (crate::live_hw::taurus::has_taurus_pon_node(sysroot)
+            && !resolve_in_sysroot(sysroot, "/dev/zte-pon").exists());
+    let pon_hw = (board.has_pon || is_taurus) && has_pon_hardware_node(sysroot);
+    let runtime_json = if board.has_pon || is_taurus {
+        fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/zte_pon_status.json")).ok()
+    } else {
+        None
+    };
+    let live_pon = if board.has_pon || is_taurus {
+        crate::live_hw::fetch_pon_detail(sysroot)
+    } else {
+        None
+    };
 
+    let default_mode = board.pon_modes.first().copied().unwrap_or("xgpon");
     let enabled = match persisted.get("enabled").map(String::as_str) {
         Some("1" | "true") => true,
         Some("0" | "false") => false,
@@ -243,11 +276,23 @@ pub fn handle_wan_pon_get(
     let mode = persisted
         .get("mode")
         .filter(|v| !v.is_empty() && v.as_str() != "auto")
-        .cloned()
+        .map(|v| {
+            if is_taurus {
+                crate::live_hw::taurus::taurus_pon_mode_to_canonical(v)
+            } else {
+                v.clone()
+            }
+        })
         .or_else(|| {
             sec.and_then(|s| s.opt("mode"))
                 .filter(|v| !v.is_empty() && *v != "auto")
-                .map(|v| v.to_string())
+                .map(|v| {
+                    if is_taurus {
+                        crate::live_hw::taurus::taurus_pon_mode_to_canonical(v)
+                    } else {
+                        v.to_string()
+                    }
+                })
         })
         .or_else(|| {
             live_pon
@@ -255,7 +300,7 @@ pub fn handle_wan_pon_get(
                 .filter(|p| !p.mode.is_empty() && p.mode != "auto")
                 .map(|p| p.mode.clone())
         })
-        .unwrap_or_else(|| "xgpon".to_string());
+        .unwrap_or_else(|| default_mode.to_string());
     let gemport = sec
         .and_then(|s| s.opt("gemport"))
         .filter(|v| !v.is_empty())
@@ -294,7 +339,11 @@ pub fn handle_wan_pon_get(
     let macaddr = resolve_pon_staged_or_uci(
         &persisted,
         "macaddr",
-        sec.and_then(|s| s.opt("macaddr").or_else(|| s.opt("pon_mac"))),
+        sec.and_then(|s| {
+            s.opt("macaddr")
+                .or_else(|| s.opt("onu_mac"))
+                .or_else(|| s.opt("pon_mac"))
+        }),
         "",
     );
     let operator_id = resolve_pon_staged_or_uci(
@@ -394,7 +443,11 @@ pub fn handle_wan_pon_get(
         &persisted,
         "device",
         sec.and_then(|s| s.opt("device")),
-        "",
+        if board.is_realtek_taurus() {
+            board.pon_ifname
+        } else {
+            ""
+        },
     );
     let i2c_bus_str = resolve_pon_staged_or_uci(
         &persisted,
@@ -451,10 +504,25 @@ pub fn handle_wan_pon_get(
     };
 
     // Zero-fork factory identity (NEVER emit factory regid/loid/loid_passwd!)
-    let factory_cache = fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/zte-pon-factory"))
-        .ok()
-        .and_then(|txt| parse_factory_cache_str(&txt));
-    let (dual_bob, sym10g, supported_modes) = detect_pon_capabilities(sysroot, sec);
+    let factory_cache = if board.is_zte() {
+        fs::read_to_string(resolve_in_sysroot(sysroot, "/tmp/zte-pon-factory"))
+            .ok()
+            .and_then(|txt| parse_factory_cache_str(&txt))
+    } else {
+        None
+    };
+    let taurus_factory = if factory_cache.is_none() && is_taurus {
+        crate::live_hw::taurus::read_taurus_factory_identity(sysroot)
+    } else {
+        None
+    };
+    let (dual_bob, sym10g, supported_modes) = if board.is_realtek_taurus() {
+        (false, false, board.pon_modes.to_vec())
+    } else if board.has_pon || is_taurus {
+        detect_pon_capabilities(sysroot, sec)
+    } else {
+        (false, false, Vec::new())
+    };
     let apply_state = read_pon_apply_state(sysroot);
 
     let o_state = live_pon
@@ -521,6 +589,14 @@ pub fn handle_wan_pon_get(
     let mut w = JsonWriter::with_capacity(4096);
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.kv_str(
+        "pon_backend",
+        if is_taurus {
+            "rtl9617c_pon_control"
+        } else {
+            "zte_pon"
+        },
+    );
     w.kv_bool("pon_hardware_present", pon_hw);
     w.kv_bool("enabled", enabled);
     w.kv_str("mode", &mode);
@@ -592,6 +668,16 @@ pub fn handle_wan_pon_get(
             },
         );
         w.kv_str("param_part", &fac.param_part);
+    } else if let Some(ref tfac) = taurus_factory {
+        w.kv_bool("valid", tfac.valid);
+        w.kv_str("sn", &tfac.sn);
+        w.kv_str("model", &tfac.model);
+        w.kv_str("hw_ver", &tfac.hw_ver);
+        w.kv_str("vendor_id", &tfac.vendor_id);
+        w.kv_str("vssn", &tfac.sn);
+        w.kv_str("mac", &tfac.mac);
+        w.kv_str("pon_mac", &tfac.mac);
+        w.kv_str("param_part", "ubi:factory");
     } else {
         let fallback_sn = live_pon
             .as_ref()
@@ -813,6 +899,19 @@ fn apply_live_pon_mgr() -> Result<String, String> {
             });
         }
         Ok(stdout.trim().to_string())
+    } else if Path::new("/etc/init.d/pon").exists() {
+        // Realtek Taurus `rtl9617c-pon-control` service orchestration
+        let (code, stdout, stderr) =
+            crate::live_hw::run_cmd_capture_timeout("/etc/init.d/pon", &["restart"], 15_000)?;
+        if code != 0 {
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                format!("rtl9617c pon restart exited {code}")
+            } else {
+                format!("rtl9617c pon restart failed (exit {code}): {detail}")
+            });
+        }
+        Ok(stdout.trim().to_string())
     } else {
         Ok(String::new())
     }
@@ -948,8 +1047,26 @@ fn handle_wan_pon_action(
     let mut applied_live = false;
     let mut raw_output = String::new();
     if live {
-        let bin = zte_pon_mgr_bin();
-        match crate::live_hw::run_cmd_capture_timeout(bin, &[subcmd], timeout_ms) {
+        let use_taurus_ctl = board.is_realtek_taurus()
+            || (!Path::new("/usr/sbin/zte-pon-mgr").exists()
+                && (Path::new("/etc/init.d/pon").exists() || Path::new("/usr/sbin/pon-status").exists()));
+        let res = if use_taurus_ctl {
+            match action {
+                "reregister" | "register" | "reinit" => {
+                    crate::live_hw::run_cmd_capture_timeout("/etc/init.d/pon", &["restart"], timeout_ms)
+                }
+                "events" => {
+                    crate::live_hw::run_cmd_capture_timeout("/usr/sbin/pon-status", &["--events"], timeout_ms)
+                }
+                _ => {
+                    crate::live_hw::run_cmd_capture_timeout("/usr/sbin/pon-status", &["--json"], timeout_ms)
+                }
+            }
+        } else {
+            let bin = zte_pon_mgr_bin();
+            crate::live_hw::run_cmd_capture_timeout(bin, &[subcmd], timeout_ms)
+        };
+        match res {
             Ok((0, stdout, _)) => {
                 raw_output = stdout.trim().to_string();
                 if invalidate_cache {
@@ -1062,6 +1179,14 @@ pub(crate) fn handle_wan_pon_set_with_sysroot(
     board: &BoardCapabilities,
     request_id: &str,
 ) -> HttpResponse {
+    if !board.has_pon {
+        return HttpResponse::error_json(
+            400,
+            "UNSUPPORTED_HARDWARE",
+            &format!("PON optical interface is not present on board '{}'", board.board_id),
+            request_id,
+        );
+    }
     let body = std::str::from_utf8(&req.body).unwrap_or("");
     if let Some(act) = extract_json_string(body, "action") {
         let a = act.trim();

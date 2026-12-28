@@ -710,11 +710,10 @@ impl MsdRuntime {
             let peer_ip = in_addr_to_ipv4(peer.sin_addr);
             let client = HttpClient::new(slot, fd, peer_ip, now, gen);
 
-            let mut ev = epoll_event {
-                events: client.ep_events,
-                pad: 0,
-                data: ep_make_token(EpKind::ClientHttp, slot as u16, gen),
-            };
+            let mut ev = epoll_event::new(
+                client.ep_events,
+                ep_make_token(EpKind::ClientHttp, slot as u16, gen),
+            );
             if unsafe { libc_ffi::epoll_ctl(self.ep_fd, EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
                 unsafe { libc_ffi::close(fd) };
                 continue;
@@ -1021,11 +1020,7 @@ pub fn main_zte_iptv_msd(args: &[String]) -> i32 {
     }
 
     let listen_gen = rt.next_ep_gen();
-    let mut lev = epoll_event {
-        events: EPOLLIN,
-        pad: 0,
-        data: ep_make_token(EpKind::Listen, 0, listen_gen),
-    };
+    let mut lev = epoll_event::new(EPOLLIN, ep_make_token(EpKind::Listen, 0, listen_gen));
     if unsafe { libc_ffi::epoll_ctl(rt.ep_fd, EPOLL_CTL_ADD, rt.listen_fd, &mut lev) } < 0 {
         syslog_close();
         return 1;
@@ -1050,11 +1045,7 @@ pub fn main_zte_iptv_msd(args: &[String]) -> i32 {
         timerfd_settime(rt.tmr_fd, 0, &its, std::ptr::null_mut());
     }
     let tmr_gen = rt.next_ep_gen();
-    let mut tev = epoll_event {
-        events: EPOLLIN,
-        pad: 0,
-        data: ep_make_token(EpKind::Timer, 0, tmr_gen),
-    };
+    let mut tev = epoll_event::new(EPOLLIN, ep_make_token(EpKind::Timer, 0, tmr_gen));
     if unsafe { libc_ffi::epoll_ctl(rt.ep_fd, EPOLL_CTL_ADD, rt.tmr_fd, &mut tev) } < 0 {
         syslog_close();
         return 1;

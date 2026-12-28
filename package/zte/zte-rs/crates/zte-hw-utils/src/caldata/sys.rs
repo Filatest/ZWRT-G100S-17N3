@@ -9,6 +9,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use zte_sys::libc_ffi::{self, mode_t, EINTR, O_CLOEXEC, O_CREAT, O_TRUNC, O_WRONLY};
 
 use super::eeprom::{parse_sysfs_mac, parse_tagh0201_mac};
+use super::jffs2::extract_jffs2_file;
 
 pub const MAX_WLAN_PART_BYTES: usize = 8 * 1024 * 1024;
 const S_IFCHR: mode_t = 0o020000;
@@ -100,8 +101,10 @@ pub fn slurp_mtd_by_name(want_name: &str) -> Option<(Vec<u8>, String)> {
     None
 }
 
-/// Read board factory MAC from `"parameter tags"` MTD (`TAGH0201`), falling back to sysfs netdev MACs.
+/// Read board factory MAC from `"parameter tags"` / `"parameter-tags"` / `"wlan"` / `"wlan_ext"`
+/// (checking both raw `TAGH0201` and JFFS2 `/paramtag`), falling back to sysfs netdev MACs.
 pub fn read_board_factory_mac() -> Option<[u8; 6]> {
+    const TAG_MTDS: &[&str] = &["parameter tags", "parameter-tags", "wlan", "wlan_ext"];
     const NETDEV_FALLBACKS: &[&str] = &[
         "/sys/class/net/pon/address",
         "/sys/class/net/eth0/address",
@@ -109,9 +112,16 @@ pub fn read_board_factory_mac() -> Option<[u8; 6]> {
         "/sys/class/net/br-lan/address",
     ];
 
-    if let Some((pbuf, _)) = slurp_mtd_by_name("parameter tags") {
-        if let Some(mac) = parse_tagh0201_mac(&pbuf) {
-            return Some(mac);
+    for part in TAG_MTDS {
+        if let Some((pbuf, _)) = slurp_mtd_by_name(part) {
+            if let Some(mac) = parse_tagh0201_mac(&pbuf) {
+                return Some(mac);
+            }
+            if let Some(ptag) = extract_jffs2_file(&pbuf, "paramtag") {
+                if let Some(mac) = parse_tagh0201_mac(&ptag) {
+                    return Some(mac);
+                }
+            }
         }
     }
 

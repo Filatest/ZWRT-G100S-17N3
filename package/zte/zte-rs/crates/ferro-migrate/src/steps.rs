@@ -46,6 +46,38 @@ config port 'lan5'
 \toption type 'copper'
 ";
 
+const LUCI_NETPORTS_4PORT_TEMPLATE: &str = "\
+config global 'global'
+\toption default_additional_info 'true'
+\toption default_h_mode 'true'
+\toption hv_mode_switch_button 'true'
+
+config port 'pon'
+\toption ifname 'pon'
+\toption name 'XG-PON'
+\toption type 'sfp'
+
+config port 'lan1'
+\toption ifname 'lan1'
+\toption name 'LAN1 (2.5G)'
+\toption type 'copper'
+
+config port 'lan2'
+\toption ifname 'lan2'
+\toption name 'LAN2 (1G)'
+\toption type 'copper'
+
+config port 'lan3'
+\toption ifname 'lan3'
+\toption name 'LAN3 (1G)'
+\toption type 'copper'
+
+config port 'lan4'
+\toption ifname 'lan4'
+\toption name 'LAN4 (1G)'
+\toption type 'copper'
+";
+
 fn sys_opt(env: &Env, key: &str) -> Option<String> {
     let sys = env.load_uci("system").ok()?;
     sys.get("@system[0]", key)
@@ -58,7 +90,13 @@ fn sys_opt(env: &Env, key: &str) -> Option<String> {
 /// `br-lan.vlan_filtering=0` ONLY on fresh installs with untouched default LAN config.
 /// NEVER modifies custom `lan.ipaddr` or `proto != static`.
 pub fn step_s03_onu_lan_fresh_defaults(env: &Env, is_upgrade: bool) -> Result<(), String> {
-    if is_upgrade || env.is_sr1010() {
+    if is_upgrade
+        || env.is_sr1010()
+        || env.is_mtk_filogic_board()
+        || env.is_rockchip_board()
+        || env.is_x86_64_board()
+        || env.is_taurus_board()
+    {
         return Ok(());
     }
     if sys_opt(env, "zte_onu_net_init").as_deref() == Some("1") {
@@ -172,7 +210,9 @@ pub fn step_s04_system_base_defaults(env: &Env, is_upgrade: bool) -> Result<(), 
                 sys.set("@system[0]", "zonename", "Asia/Shanghai");
             }
 
-            if env.is_g100_board() && env.is_executable("/etc/init.d/zram") {
+            if (env.is_ferro_onu_board() || env.is_taurus_board() || env.is_mtk_filogic_board())
+                && env.is_executable("/etc/init.d/zram")
+            {
                 let zram_mb = match env.non_cma_ram_kib() {
                     Some(mem) if mem >= 1_536_000 => "512",
                     Some(mem) if mem >= 768_000 => "256",
@@ -206,12 +246,15 @@ pub fn step_s04_system_base_defaults(env: &Env, is_upgrade: bool) -> Result<(), 
         }
     }
 
-    // 3. network.@globals[0].packet_steering='0' if unset (+ fresh wwan proto='dhcp')
+    // 3. network.@globals[0].packet_steering='0' if unset on non-x86_64 (+ fresh wwan proto='dhcp')
     if env.exists("/etc/config/network") {
         let mut net = env
             .load_uci("network")
             .map_err(|e| format!("S04 load network failed: {e}"))?;
-        if net.resolve_section("@globals[0]").is_some()
+        if !env.is_x86_64_board()
+            && !env.is_mtk_filogic_board()
+            && !env.is_rockchip_board()
+            && net.resolve_section("@globals[0]").is_some()
             && net
                 .get("@globals[0]", "packet_steering")
                 .map(str::is_empty)
@@ -253,7 +296,11 @@ pub fn step_s04_system_base_defaults(env: &Env, is_upgrade: bool) -> Result<(), 
     }
 
     // 4. dhcp.@dnsmasq[0].filter_aaaa='0' if currently '1' and legacy sentinels absent
-    if env.is_g100_board() && !g100s_dns_init && !g100s_idle_svc_init && env.exists("/etc/config/dhcp") {
+    if (env.is_ferro_onu_board() || env.is_taurus_board())
+        && !g100s_dns_init
+        && !g100s_idle_svc_init
+        && env.exists("/etc/config/dhcp")
+    {
         let mut dhcp = env
             .load_uci("dhcp")
             .map_err(|e| format!("S04 load dhcp failed: {e}"))?;
@@ -312,11 +359,16 @@ pub fn step_s04_system_base_defaults(env: &Env, is_upgrade: bool) -> Result<(), 
         }
     }
 
-    if env.is_g100_board() && env.is_executable("/usr/libexec/rpcd/netports") {
+    if env.is_ferro_onu_board() && env.is_executable("/usr/libexec/rpcd/netports") {
         let np_path = env.path("/etc/config/luci_netports");
         let empty_or_missing = fs::metadata(&np_path).map(|m| m.len() == 0).unwrap_or(true);
         if empty_or_missing {
-            let _ = atomic_io::write_atomic_str(&np_path, LUCI_NETPORTS_TEMPLATE, 0o644);
+            let tpl = if env.is_g7715v5() {
+                LUCI_NETPORTS_4PORT_TEMPLATE
+            } else {
+                LUCI_NETPORTS_TEMPLATE
+            };
+            let _ = atomic_io::write_atomic_str(&np_path, tpl, 0o644);
         }
     }
 
@@ -347,7 +399,11 @@ pub fn step_s05_firewall_offload_fullcone(env: &Env) -> Result<(), String> {
         .unwrap_or(true);
     if fo_unset && fo_hw_unset {
         fw.set("@defaults[0]", "flow_offloading", "1");
-        fw.set("@defaults[0]", "flow_offloading_hw", "1");
+        if env.is_x86_64_board() || env.is_rockchip_board() {
+            fw.set("@defaults[0]", "flow_offloading_hw", "0");
+        } else {
+            fw.set("@defaults[0]", "flow_offloading_hw", "1");
+        }
     }
 
     let fc_unset = fw
@@ -367,7 +423,12 @@ pub fn step_s05_firewall_offload_fullcone(env: &Env) -> Result<(), String> {
 /// Single unified CPUFreq migration respecting BOTH `ferro40_gov_migrated` and
 /// `zwrt_gov_migrated`. Does NOT invoke `cpufreq start` (S20cpufreq applies once).
 pub fn step_s06_cpufreq_v40_policy(env: &Env) -> Result<(), String> {
-    if !env.exists("/etc/config/cpufreq") {
+    // ZX279133 1200 MHz OPP ceiling / 688128 kHz minfreq must NEVER clamp MT7988A, Rockchip, x86_64, or Taurus!
+    if env.is_mtk_filogic_board()
+        || env.is_rockchip_board()
+        || env.is_x86_64_board()
+        || !env.exists("/etc/config/cpufreq")
+    {
         return Ok(());
     }
     let mut cf = env
@@ -387,29 +448,33 @@ pub fn step_s06_cpufreq_v40_policy(env: &Env) -> Result<(), String> {
     let min = cf.get("@cpufreq[0]", "minfreq").unwrap_or("").to_string();
     let max = cf.get("@cpufreq[0]", "maxfreq").unwrap_or("").to_string();
     let m_max = cf.get("@cpufreq[0]", "zwrt_maxfreq_migrated") == Some("1");
+    let safe_max = env.cpu_safe_max_khz();
+    let safe_max_str = safe_max.to_string();
+    let default_min = env.cpu_default_min_khz();
 
     if gov.is_empty() || gov == "schedutil" {
         cf.set("@cpufreq[0]", "governor", "performance");
-        if min.is_empty() || min == "500000" {
-            cf.set("@cpufreq[0]", "minfreq", "688128");
+        if min.is_empty() || (!env.is_taurus_board() && min == "500000") {
+            cf.set("@cpufreq[0]", "minfreq", default_min);
         }
     } else if min.is_empty() {
-        cf.set("@cpufreq[0]", "minfreq", "688128");
+        cf.set("@cpufreq[0]", "minfreq", default_min);
     }
 
     match max.parse::<u32>() {
         Err(_) => {
-            cf.set("@cpufreq[0]", "maxfreq", "1200000");
+            cf.set("@cpufreq[0]", "maxfreq", &safe_max_str);
         }
-        Ok(v) if v > 1_200_000 => {
-            cf.set("@cpufreq[0]", "maxfreq", "1200000");
+        Ok(v) if v > safe_max => {
+            cf.set("@cpufreq[0]", "maxfreq", &safe_max_str);
         }
         Ok(1_000_000)
             if !m_max
+                && safe_max > 1_000_000
                 && matches!(min.as_str(), "" | "500000" | "688128")
                 && matches!(gov.as_str(), "" | "schedutil" | "performance") =>
         {
-            cf.set("@cpufreq[0]", "maxfreq", "1200000");
+            cf.set("@cpufreq[0]", "maxfreq", &safe_max_str);
         }
         Ok(_) => {}
     }
@@ -520,8 +585,12 @@ fn configure_ttyd_default_if_uncustomized(env: &Env) {
 /// Unified conntrack sysctl (16384/8192), idle service disablement, base mem-slim,
 /// optional plugins on-demand defaults, UPnP default STUN, and untouched mwan3 disable.
 pub fn step_s07_idle_services_and_mem_slim(env: &Env) -> Result<(), String> {
-    // 1. Unified /etc/sysctl.d/96-g100-conntrack.conf (16384/8192; preserves user overrides)
-    if env.path("/etc/sysctl.d").is_dir() {
+    // 1. Unified /etc/sysctl.d/96-g100-conntrack.conf (16384/8192 for 512M G100; skip on Filogic / Rockchip / x86_64)
+    if !env.is_mtk_filogic_board()
+        && !env.is_rockchip_board()
+        && !env.is_x86_64_board()
+        && env.path("/etc/sysctl.d").is_dir()
+    {
         let ct_path = env.path("/etc/sysctl.d/96-g100-conntrack.conf");
         let is_symlink = fs::symlink_metadata(&ct_path)
             .map(|m| m.file_type().is_symlink())
@@ -550,8 +619,8 @@ pub fn step_s07_idle_services_and_mem_slim(env: &Env) -> Result<(), String> {
         }
     }
 
-    // 2. Fix legacy samba4.interface='lan wan' -> 'lan' on G100
-    if env.is_g100_board() && env.exists("/etc/config/samba4") {
+    // 2. Fix legacy samba4.interface='lan wan' -> 'lan' on FerroOS ONU boards
+    if env.is_ferro_onu_board() && env.exists("/etc/config/samba4") {
         if let Ok(mut s4) = env.load_uci("samba4") {
             if s4.get("@samba[0]", "interface") == Some("lan wan") {
                 s4.set("@samba[0]", "interface", "lan");
@@ -565,8 +634,8 @@ pub fn step_s07_idle_services_and_mem_slim(env: &Env) -> Result<(), String> {
     let plugins_done = sys_opt(env, "ferro402_plugins_ondemand_migrated").as_deref() == Some("1");
     let upnp_done = sys_opt(env, "istoreos_upnp_force_init").as_deref() == Some("1");
 
-    // 3. G100 idle storage/discovery/ttyd defaults
-    if env.is_g100_board() && !g100s_idle_done {
+    // 3. FerroOS ONU idle storage/discovery/ttyd defaults
+    if env.is_ferro_onu_board() && !g100s_idle_done {
         let mut smb_active = env
             .load_uci("ksmbd")
             .ok()
@@ -1243,6 +1312,13 @@ fn clamp_dropin_cache_size(text: &str, max_val: u32) -> Option<String> {
 /// Enable `zx279133-wan-ports` (respecting `10_disable_services`) and register
 /// `firewall.zx279133_wan_ports` include.
 pub fn step_s10_wan_ports_fw4_include(env: &Env) -> Result<(), String> {
+    if env.is_mtk_filogic_board()
+        || env.is_rockchip_board()
+        || env.is_taurus_board()
+        || env.is_x86_64_board()
+    {
+        return Ok(());
+    }
     if sys_opt(env, "zx279133_wan_ports_init").as_deref() == Some("1") {
         return Ok(());
     }

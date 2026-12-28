@@ -43,6 +43,7 @@ pub(super) fn wifi_ifname_bands(ifname: &str) -> u8 {
                 return match band_s {
                     "0" => 0x01,
                     "1" => 0x02,
+                    "2" => 0x04,
                     _ => 0,
                 };
             }
@@ -140,7 +141,7 @@ pub fn format_wired_port_label(ifname: &str) -> String {
     if lo.starts_with("fttr") {
         return "FTTR 光口".to_string();
     }
-    if lo.starts_with("lan") || lo.starts_with("eth") {
+    if lo.starts_with("lan") || lo.starts_with("eth") || lo.starts_with("sfp") {
         return t.to_ascii_uppercase();
     }
     t.to_string()
@@ -1804,8 +1805,8 @@ mod tests {
             version: 1,
             reserved: 0,
         });
-        mlo_ack.put_attr(NL80211_ATTR_MAC, &[0xde, 0xf6, 0x27, 0x0c, 0xcb, 0x26]);
-        mlo_ack.put_attr(NL80211_ATTR_MLD_ADDR, &[0xde, 0xf6, 0x27, 0x0c, 0xcb, 0x26]);
+        mlo_ack.put_attr(NL80211_ATTR_MAC, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x26]);
+        mlo_ack.put_attr(NL80211_ATTR_MLD_ADDR, &[0x02, 0x00, 0x00, 0x00, 0x00, 0x26]);
         let si_ack = mlo_ack.begin_nested(NL80211_ATTR_STA_INFO);
         mlo_ack.put_attr(NL80211_STA_INFO_SIGNAL, &[0u8]);
         mlo_ack.put_attr(NL80211_STA_INFO_SIGNAL_AVG, &[0u8]);
@@ -1820,7 +1821,7 @@ mod tests {
         let mut map_ack = BTreeMap::new();
         parse_nl80211_stations(&mlo_ack.finish(), 6, "zte-mld0", Some(-92), &mut map_ack);
         let sta_ack = map_ack
-            .get("de:f6:27:0c:cb:26")
+            .get("02:00:00:00:00:26")
             .expect("MLO STA with ACK_SIGNAL fallback");
         assert!(sta_ack.mld_sta);
         assert_eq!(sta_ack.signal_dbm, Some(-54));

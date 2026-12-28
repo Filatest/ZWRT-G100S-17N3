@@ -794,16 +794,16 @@ fn test_pon_calibrate_mtd_paramtag_parser() {
     push_tlv(&mut raw, 515, b"V1.1");
     push_tlv(&mut raw, 516, b"G7615");
     push_tlv(&mut raw, 2176, b"ZTEG");
-    push_tlv(&mut raw, 2177, b"D73D3507");
+    push_tlv(&mut raw, 2177, b"12345678");
     push_tlv(&mut raw, 2180, b"secretpw");
     push_tlv(&mut raw, 2181, b"LOID123456");
 
     let fac = parse_paramtag_buf(&raw).expect("TAGH0201 must parse");
     assert!(fac.valid);
     assert_eq!(fac.mac, "28:9e:fc:11:22:33");
-    assert_eq!(fac.sn, "ZTEGD73D3507");
+    assert_eq!(fac.sn, "ZTEG12345678");
     assert_eq!(fac.vendor_id, "ZTEG");
-    assert_eq!(fac.vssn, "D73D3507");
+    assert_eq!(fac.vssn, "12345678");
     assert_eq!(fac.model, "G7615");
     assert_eq!(fac.hw_ver, "V1.1");
     assert_eq!(fac.loid, "LOID123456");

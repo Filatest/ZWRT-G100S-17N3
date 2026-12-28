@@ -118,8 +118,8 @@ fn sanitize_upload_filename(raw: &str) -> Result<String, &'static str> {
     Ok(name.to_string())
 }
 
-fn is_forbidden_itb_filename(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".itb")
+fn is_forbidden_itb_filename(name: &str, board: &BoardCapabilities) -> bool {
+    zte_ota::board::is_forbidden_ota_artifact(name, board.flash_topology)
 }
 
 pub(super) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -298,13 +298,18 @@ pub(super) fn ota_upload_impl(
             );
         }
     };
-    if total > OTA_UPLOAD_MAX_TOTAL_BYTES {
-        return HttpResponse::error_json(
-            413,
-            "PAYLOAD_TOO_LARGE",
-            "固件总大小超过 64 MiB 安全上限",
-            request_id,
-        );
+    let max_upload_bytes = if board.flash_topology.is_fitblk() {
+        board.fit_hard_limit_bytes.saturating_sub(1)
+    } else {
+        OTA_UPLOAD_MAX_TOTAL_BYTES
+    };
+    if total > max_upload_bytes {
+        let msg = if board.flash_topology.is_fitblk() {
+            "Realtek Taurus FIT 固件大小必须严格小于 48 MiB U-Boot 上限"
+        } else {
+            "固件总大小超过 64 MiB 安全上限"
+        };
+        return HttpResponse::error_json(413, "PAYLOAD_TOO_LARGE", msg, request_id);
     }
 
     let filename_raw = req
@@ -314,13 +319,15 @@ pub(super) fn ota_upload_impl(
         Ok(n) => n,
         Err(msg) => return HttpResponse::error_json(400, "VALIDATION_ERROR", msg, request_id),
     };
-    if is_forbidden_itb_filename(&filename) {
-        return HttpResponse::error_json(
-            400,
-            "VALIDATION_ERROR",
-            "禁止直接刷入 .itb 内核镜像，请上传完整的 sysupgrade.bin 固件包",
-            request_id,
-        );
+    if is_forbidden_itb_filename(&filename, board) {
+        let msg = if board.flash_topology.is_fitblk() {
+            "禁止直接刷入 -recovery.itb / initramfs 恢复镜像，请上传完整的 -sysupgrade.itb 固件包"
+        } else if board.flash_topology == zte_ota::board::FlashTopology::FitSysupgrade {
+            "禁止刷入 recovery/initramfs/factory 或非 .itb 固件，请上传完整的 sysupgrade.itb 固件包"
+        } else {
+            "禁止直接刷入 .itb / recovery / factory 镜像，请上传完整的 sysupgrade.bin 固件包"
+        };
+        return HttpResponse::error_json(400, "VALIDATION_ERROR", msg, request_id);
     }
 
     let is_final = match req.query_param("final") {
@@ -828,4 +835,92 @@ pub fn handle_system_ota_flash(
         &run_live_sysupgrade_test_with_mode,
         allow_live_flash,
     )
+}
+
+#[cfg(test)]
+mod filogic_ota_upload_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn dummy_tester(_p: &Path) -> (bool, String) {
+        (true, "sysupgrade --test passed".to_string())
+    }
+
+    fn upload_req(filename: &str, payload: &[u8]) -> HttpRequest {
+        let query = format!("offset=0&total={}&filename={filename}&final=1", payload.len());
+        HttpRequest {
+            method: "POST".to_string(),
+            target: format!("/api/system/ota/upload?{query}"),
+            path: "/api/system/ota/upload".to_string(),
+            query,
+            headers: BTreeMap::new(),
+            body: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn filogic_wifi7_ota_upload_enforces_fit_vs_ubi_image_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "fa4_filogic_ota_upload_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let payload = b"FAKE_FIRMWARE_IMAGE_BYTES";
+
+        let ubm = BoardCapabilities::zenwifi_bt8_ubootmod();
+        let ok_itb = ota_upload_impl(
+            &upload_req("ferroos-asus_zenwifi-bt8-ubootmod-squashfs-sysupgrade.itb", payload),
+            &ubm,
+            "ubm-ok",
+            &dir,
+            Some(256 * 1024 * 1024),
+            dummy_tester,
+        );
+        assert_eq!(ok_itb.status, 200, "{}", String::from_utf8_lossy(&ok_itb.body));
+
+        for bad in [
+            "openwrt-asus_zenwifi-bt8-ubootmod-initramfs-recovery.itb",
+            "ferroos-asus_zenwifi-bt8-squashfs-sysupgrade.bin",
+        ] {
+            let r = ota_upload_impl(
+                &upload_req(bad, payload),
+                &ubm,
+                "ubm-bad",
+                &dir,
+                Some(256 * 1024 * 1024),
+                dummy_tester,
+            );
+            assert_eq!(r.status, 400, "expected 400 for {bad}");
+        }
+
+        for board in [BoardCapabilities::zenwifi_bt8(), BoardCapabilities::gl_mt3600be()] {
+            let ok_bin = ota_upload_impl(
+                &upload_req("ferroos-squashfs-sysupgrade.bin", payload),
+                &board,
+                "ubi-ok",
+                &dir,
+                Some(256 * 1024 * 1024),
+                dummy_tester,
+            );
+            assert_eq!(ok_bin.status, 200, "{}", String::from_utf8_lossy(&ok_bin.body));
+
+            for bad in [
+                "ferroos-asus_zenwifi-bt8-ubootmod-squashfs-sysupgrade.itb",
+                "openwrt-asus_zenwifi-bt8-factory.bin",
+            ] {
+                let r = ota_upload_impl(
+                    &upload_req(bad, payload),
+                    &board,
+                    "ubi-bad",
+                    &dir,
+                    Some(256 * 1024 * 1024),
+                    dummy_tester,
+                );
+                assert_eq!(r.status, 400, "expected 400 for {bad} on {}", board.board_id);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

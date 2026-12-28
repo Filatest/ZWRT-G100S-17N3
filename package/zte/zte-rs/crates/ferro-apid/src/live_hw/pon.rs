@@ -794,6 +794,11 @@ fn collect_pon_detail_in_process() -> Option<LivePonDetail> {
 }
 
 pub fn fetch_pon_detail(sysroot: Option<&Path>) -> Option<LivePonDetail> {
+    if super::taurus::has_taurus_pon_node(sysroot)
+        && !resolve_hw_path(sysroot, ZTE_PON_DEV_PATH).exists()
+    {
+        return super::taurus::collect_taurus_pon_detail(sysroot);
+    }
     if sysroot.is_some() {
         return None;
     }
@@ -840,13 +845,13 @@ mod tests {
     #[test]
     fn parse_real_ponctl_output_extracts_o5_ddm_and_omci() {
         let sample = r#"=== ZTE ZX279133 Native PON Status (ABI v2) ===
-Model / Factory SN : ZTE ZXEN G100S-17N3 (V3.0) / 3E862006B6FA5724
+Model / Factory SN : ZTE ZXEN G100S-17N3 (V3.0) / 0000000000000001
 PON Mode / State   : xgpon -> O5 (Operation) (init=1, tx_laser=1)
 Signal / SerDes    : LOS=0 OPSD=N/A PLL=1 CDR=1 SYNC=1 (oem-xgpon)
 ONU-ID / EqD       : 5 (0x5) / 598372
-Active SN / LOID   : ZTEGDB87E423 / 1000026081676784 (auth=authenticated)
+Active SN / LOID   : ZTEG12345678 / LOID12345678 (auth=authenticated)
 Optical GN28L95    : RX=-9.02 dBm TX=2.04 dBm Bias=9.95 mA Temp=45.67 C Vcc=3.320 V (already_calibrated)
-Datapath / Netdevs : service_ready=1 flows=5 | pon(up, mac=00:6b:6f:a5:72:54, carrier=1, rx=437981, tx=273190)
+Datapath / Netdevs : service_ready=1 flows=5 | pon(up, mac=02:00:00:00:00:54, carrier=1, rx=437981, tx=273190)
 Daemon Status      : {"olt_vendor_id":"HWTC","vlan_ids":[41,45,43,46,1]}
 Daemon Datapath    : {"service_ready":true,"count":5,"candidates":[]}
 "#;
@@ -864,7 +869,7 @@ Daemon Datapath    : {"service_ready":true,"count":5,"candidates":[]}
         assert!((p.bias_ma.unwrap() - 9.95).abs() < 0.001);
         assert!((p.temp_c.unwrap() - 45.67).abs() < 0.001);
         assert!((p.voltage_v.unwrap() - 3.320).abs() < 0.001);
-        assert_eq!(p.pon_mac, "00:6b:6f:a5:72:54");
+        assert_eq!(p.pon_mac, "02:00:00:00:00:54");
         assert!(p.daemon_status_json.unwrap().contains("HWTC"));
         assert!(p.daemon_datapath_json.unwrap().contains("\"count\":5"));
     }

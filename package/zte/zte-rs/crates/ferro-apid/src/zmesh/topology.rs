@@ -1255,7 +1255,7 @@ pub(super) fn load_fttr_onu_info(sysroot: Option<&Path>) -> Vec<FttrOnuInfo> {
 }
 
 /// Decode a 16-hex-char GPON SN where the first 8 hex chars represent 4 ASCII bytes
-/// and the last 8 hex chars remain hex (e.g. `"3930423942A6D88E"` -> `"90b942a6d88e"`).
+/// and the last 8 hex chars remain hex (e.g. `"3032303000002760"` -> `"020000002760"`).
 fn decode_gpon_sn_hex16(sn: &str) -> Option<String> {
     let s = sn.trim();
     if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {

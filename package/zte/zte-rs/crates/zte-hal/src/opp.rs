@@ -135,11 +135,199 @@ pub static ZX279132_OPP_TABLE: &[CpuOppPoint] = &[
     },
 ];
 
+/// Verified Realtek Taurus RTL9617C OPP table matching upstream `rtk-taurus.dtsi`
+/// (quad Cortex-A55 on fixed 0.92 V rail, 400..=1200 MHz).
+pub static TAURUS_RTL9617C_OPP_TABLE: &[CpuOppPoint] = &[
+    CpuOppPoint {
+        freq_khz: 400_000,
+        freq_mhz: 400,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 500_000,
+        freq_mhz: 500,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 600_000,
+        freq_mhz: 600,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 700_000,
+        freq_mhz: 700,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 800_000,
+        freq_mhz: 800,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_000_000,
+        freq_mhz: 1000,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_050_000,
+        freq_mhz: 1050,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_100_000,
+        freq_mhz: 1100,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_150_000,
+        freq_mhz: 1150,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_200_000,
+        freq_mhz: 1200,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+];
+
+/// Verified Realtek Taurus RTL9607DM OPP table matching upstream `rtl9617c-tianyi-tyfca1-2p5g.dts`.
+/// 1100/1150/1200 MHz are explicitly blocked because 1100+ MHz triggers secondary-core hard lockup.
+pub static TAURUS_RTL9607DM_OPP_TABLE: &[CpuOppPoint] = &[
+    CpuOppPoint {
+        freq_khz: 400_000,
+        freq_mhz: 400,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 500_000,
+        freq_mhz: 500,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 600_000,
+        freq_mhz: 600,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 625_000,
+        freq_mhz: 625,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 700_000,
+        freq_mhz: 700,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 800_000,
+        freq_mhz: 800,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 900_000,
+        freq_mhz: 900,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_000_000,
+        freq_mhz: 1000,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_050_000,
+        freq_mhz: 1050,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: true,
+        blocked_reason: None,
+    },
+    CpuOppPoint {
+        freq_khz: 1_100_000,
+        freq_mhz: 1100,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: false,
+        blocked_reason: Some("blocked: RTL9607DM hard-lockup above 1050 MHz"),
+    },
+    CpuOppPoint {
+        freq_khz: 1_150_000,
+        freq_mhz: 1150,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: false,
+        blocked_reason: Some("blocked: RTL9607DM hard-lockup above 1050 MHz"),
+    },
+    CpuOppPoint {
+        freq_khz: 1_200_000,
+        freq_mhz: 1200,
+        nominal_uv: 920_000,
+        clock_latency_ns: 20_000_000,
+        safe_on_fixed_rail: false,
+        blocked_reason: Some("blocked: RTL9607DM hard-lockup above 1050 MHz"),
+    },
+];
+
 /// Return the full OPP table (safe + blocked entries) for a board's SoC family.
 pub const fn opp_table_for_board(board: &BoardProfile) -> &'static [CpuOppPoint] {
     match board.soc {
         SocFamily::Zx279133 => ZX279133_OPP_TABLE,
         SocFamily::Zx279132 => ZX279132_OPP_TABLE,
+        SocFamily::RealtekRtl9617c => TAURUS_RTL9617C_OPP_TABLE,
+        SocFamily::RealtekRtl9607dm => TAURUS_RTL9607DM_OPP_TABLE,
     }
 }
 

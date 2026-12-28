@@ -145,33 +145,58 @@ pub fn main_zte_wlan_caldata(args: &[String]) -> i32 {
         }
     };
 
-    let (part_buf, in_desc) = match &cfg.in_path {
-        Some(p) => match slurp_readonly(p) {
-            Some(buf) => (buf, p.clone()),
-            None => {
+    let (cal_buf, kind, logs) = match &cfg.in_path {
+        Some(p) => {
+            let Some(part_buf) = slurp_readonly(p) else {
+                eprintln!("zte-wlan-caldata: failed to read {p}");
+                return 1;
+            };
+            if part_buf.len() < 4096 {
                 eprintln!("zte-wlan-caldata: failed to read {p}");
                 return 1;
             }
-        },
-        None => match slurp_mtd_by_name("wlan") {
-            Some((buf, desc)) => (buf, desc),
-            None => {
-                eprintln!("zte-wlan-caldata: failed to read mtd:wlan");
-                return 1;
+            match extract_caldata_from_buffer(&part_buf, &cfg.jffs2_name, read_board_factory_mac) {
+                Some(res) => res,
+                None => {
+                    eprintln!("zte-wlan-caldata: no valid MediaTek caldata found in {p}");
+                    return 1;
+                }
             }
-        },
-    };
-
-    if part_buf.len() < 4096 {
-        eprintln!("zte-wlan-caldata: failed to read {in_desc}");
-        return 1;
-    }
-
-    let Some((cal_buf, kind, logs)) =
-        extract_caldata_from_buffer(&part_buf, &cfg.jffs2_name, read_board_factory_mac)
-    else {
-        eprintln!("zte-wlan-caldata: no valid MediaTek caldata found in {in_desc}");
-        return 1;
+        }
+        None => {
+            // Try standard MTD partitions in priority order (`wlan_ext`/`usercfg` used on CT / Syzygy G7615).
+            const DEFAULT_MTDS: &[&str] = &["wlan", "wlan_ext", "usercfg"];
+            let mut found = None;
+            let mut any_read = false;
+            for part_name in DEFAULT_MTDS {
+                let Some((part_buf, desc)) = slurp_mtd_by_name(part_name) else {
+                    continue;
+                };
+                if part_buf.len() < 4096 {
+                    continue;
+                }
+                any_read = true;
+                if let Some(res) =
+                    extract_caldata_from_buffer(&part_buf, &cfg.jffs2_name, read_board_factory_mac)
+                {
+                    found = Some((res, desc));
+                    break;
+                }
+            }
+            match found {
+                Some((res, _desc)) => res,
+                None if !any_read => {
+                    eprintln!("zte-wlan-caldata: failed to read mtd:wlan/wlan_ext/usercfg");
+                    return 1;
+                }
+                None => {
+                    eprintln!(
+                        "zte-wlan-caldata: no valid MediaTek caldata found in mtd:wlan/wlan_ext/usercfg"
+                    );
+                    return 1;
+                }
+            }
+        }
     };
 
     for line in logs {

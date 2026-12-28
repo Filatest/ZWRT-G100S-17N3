@@ -6,14 +6,15 @@ const enabled = v => /^(1|true|up|on)$/i.test(String(v));
 
 export function renderPortVisualSvg(rawName, up, speedMbps, extra = {}) {
   const name = String(rawName || '');
-  const usb = /usb/i.test(name);
-  const sfp = /sfp/i.test(name);
-  const fttr = /fttr|olt/i.test(name);
-  const fiber = !fttr && /pon|fiber|光|sc\/apc/i.test(name);
+  const kind = String(extra.kind || '').toLowerCase();
+  const usb = kind === 'usb' || /usb/i.test(name);
+  const sfp = kind === 'sfp' || /sfp/i.test(name);
+  const fttr = kind === 'fttr' || /fttr|olt/i.test(name);
+  const fiber = !fttr && (kind === 'pon' || /pon|fiber|光|sc\/apc/i.test(name));
   const live = enabled(up);
   const running = enabled(extra.running);
   const present = enabled(extra.present);
-  const fast = Number(speedMbps || 0) >= 2500 || /^lan\s*1\b|2[.p]5g|2500/i.test(name);
+  const fast = Number(speedMbps || 0) >= 2500 || kind === 'rj45_25g' || /^lan\s*1\b|2[.p]5g|2500|10g/i.test(name);
 
   let key = fast ? 'port-rj45-25g' : 'port-rj45-1g';
   const style = {};

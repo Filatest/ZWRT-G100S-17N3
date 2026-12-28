@@ -1748,7 +1748,7 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     fs::write(
         sys.join("tmp/zmesh_nodes.json"),
         r#"{"count":3,"nodes":[
-            {"node_id":"fttr-g2760","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[],"clients":[{"mac":"ea:08:a1:c2:45:36","ip":"","hostname":"","conn_type":"wifi","band":"5G","signal":-51},{"mac":"aa:bb:cc:dd:ee:77","ip":"192.168.10.77","hostname":"KeepName","conn_type":"wifi","band":"2.4G","signal":-40}]},
+            {"node_id":"fttr-g2760","al_mac":"02:00:00:00:27:60","gpon_sn":"ZTEG00002760","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[],"clients":[{"mac":"ea:08:a1:c2:45:36","ip":"","hostname":"","conn_type":"wifi","band":"5G","signal":-51},{"mac":"aa:bb:cc:dd:ee:77","ip":"192.168.10.77","hostname":"KeepName","conn_type":"wifi","band":"2.4G","signal":-40}]},
             {"node_id":"eth-peer","al_mac":"aa:bb:cc:dd:ee:99","gpon_sn":"","model":"ZXEN G2760","proto_id":"owrt_ubus","backhaul_type":"ethernet","backhaul_port":"lan2","ip":"","role":"agent","ssh_managed":true,"online":true,"ports":[],"radios":[{"bssid":"aa:bb:cc:dd:ee:9a","band":"5g","channel":36}]},
             {"node_id":"bad-zero","al_mac":"11:22:33:44:55:00","model":"AP-Zero","proto_id":"easymesh","backhaul_type":"ethernet","backhaul_port":"lan3","ip":"0.0.0.0","role":"agent","wsc_m2_sent":true,"online":true,"ports":[]}
         ]}"#,
@@ -1758,7 +1758,7 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     // 1. Enrich empty IP from /tmp/dhcp.leases + /proc/net/arp (ignoring 00:00:00:00:00:00 and 0.0.0.0)
     fs::write(
         sys.join("tmp/dhcp.leases"),
-        "1798072756 90:B9:42:A6:D8:8E 192.168.10.211 FTTRSub_G2760 01:90:b9:42:a6:d8:8e\n\
+        "1798072756 02:00:00:00:27:60 192.168.10.211 FTTRSub_G2760 01:02:00:00:00:27:60\n\
          1798072756 ea:08:a1:c2:45:36 192.168.10.168 Mac 01:ea:08:a1:c2:45:36\n\
          1798072756 00:00:00:00:00:00 192.168.10.250 BadZeroMac *\n\
          1798072756 11:22:33:44:55:00 0.0.0.0 BadZeroIp *\n\
@@ -1768,16 +1768,16 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     fs::write(
         sys.join("proc/net/arp"),
         "IP address       HW type     Flags       HW address            Mask     Device\n\
-         192.168.10.211   0x1         0x2         90:b9:42:a6:d8:8e     *        br-lan\n\
+         192.168.10.211   0x1         0x2         02:00:00:00:27:60     *        br-lan\n\
          192.168.10.251   0x1         0x0         00:00:00:00:00:00     *        br-lan\n\
          0.0.0.0          0x1         0x2         11:22:33:44:55:00     *        br-lan\n",
     )
     .unwrap();
 
-    // 2. FTTR ONU UNI status (0/2 up): SN "3930423942A6D88E" decodes to "90b942a6d88e"
+    // 2. FTTR ONU UNI status (0/2 up): SN "3032303000002760" decodes to "020000002760"
     fs::write(
         sys.join("tmp/zte-fttr-status.json"),
-        r#"{"onus":[{"onu_id":0,"sn":"3930423942A6D88E","model":"ZXEN G2760","online":true,"unis":[
+        r#"{"onus":[{"onu_id":0,"sn":"3032303000002760","model":"ZXEN G2760","online":true,"unis":[
             {"port":1,"link":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0},
             {"port":2,"link":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}
         ]}]}"#,
@@ -1837,12 +1837,12 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     fs::write(
         sys.join("proc/net/arp"),
         "IP address       HW type     Flags       HW address            Mask     Device\n\
-         192.168.10.212   0x1         0x2         90:b9:42:a6:d8:8e     *        br-lan\n",
+         192.168.10.212   0x1         0x2         02:00:00:00:27:60     *        br-lan\n",
     )
     .unwrap();
     fs::write(
         sys.join("tmp/zte-fttr-status.json"),
-        r#"{"onus":[{"onu_id":0,"sn":"3930423942A6D88E","model":"ZXEN G2760","online":true,"unis":[
+        r#"{"onus":[{"onu_id":0,"sn":"3032303000002760","model":"ZXEN G2760","online":true,"unis":[
             {"port":1,"link":true,"speed_mbps":1000,"max_speed_mbps":1000,"vlan_id":10},
             {"port":2,"link":false,"speed_mbps":0,"max_speed_mbps":1000,"vlan_id":0}
         ]}]}"#,
@@ -1879,7 +1879,7 @@ fn zmesh_enriches_node_ip_from_dhcp_arp_and_fttr_onu_uni_ports() {
     fs::write(
         sys.join("tmp/zmesh_nodes.json"),
         r#"{"count":2,"nodes":[
-            {"node_id":"fttr-dhcp-only","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[]},
+            {"node_id":"fttr-dhcp-only","al_mac":"02:00:00:00:27:60","gpon_sn":"ZTEG00002760","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_port":"fttr0","ip":"","role":"agent","enrolled":true,"online":true,"ports":[]},
             {"node_id":"non-fttr-only","al_mac":"cc:dd:ee:ff:00:11","model":"ZXEN G2760","proto_id":"easymesh","backhaul_type":"ethernet","backhaul_port":"lan1","ip":"","role":"agent","wsc_m2_sent":true,"online":true,"ports":[]}
         ]}"#,
     )
@@ -1930,7 +1930,7 @@ fn fttr_cross_join_full_telemetry_olt_rx_null_and_capabilities_elevation() {
     fs::write(
         sys.join("tmp/zmesh_nodes.json"),
         r#"{"count":3,"nodes":[
-            {"node_id":"fttr-1","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","fw_ver":"","hw_ver":"","role":"agent","enrolled":true,"online":true,"capabilities":{"led":true,"locate":false,"reboot":false,"radio_cfg":false,"radio_override":false,"ports":false,"steer":false,"kick":false},"ports":[{"name":"LAN1","port":1,"up":true,"speed_mbps":1000}]},
+            {"node_id":"fttr-1","al_mac":"02:00:00:00:27:60","gpon_sn":"ZTEG00002760","model":"ZXEN G2760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","fw_ver":"","hw_ver":"","role":"agent","enrolled":true,"online":true,"capabilities":{"led":true,"locate":false,"reboot":false,"radio_cfg":false,"radio_override":false,"ports":false,"steer":false,"kick":false},"ports":[{"name":"LAN1","port":1,"up":true,"speed_mbps":1000}]},
             {"node_id":"zte-unmatched","al_mac":"78:52:37:00:00:99","model":"G1612-C","proto_id":"zte_oem","backhaul_type":"ethernet","backhaul_port":"lan1","role":"agent","enrolled":true,"online":true,"capabilities":{"led":false,"locate":true,"reboot":false,"radio_cfg":false,"radio_override":false,"ports":false,"steer":false,"kick":false}},
             {"node_id":"owrt-peer","al_mac":"aa:11:22:33:44:55","model":"AX6000","proto_id":"owrt_ubus","backhaul_type":"ethernet","backhaul_port":"lan2","role":"agent","ssh_managed":true,"online":true,"capabilities":{"led":false,"locate":false,"reboot":true,"radio_cfg":false,"radio_override":false,"ports":false,"steer":false,"kick":false}}
         ]}"#,
@@ -1940,7 +1940,7 @@ fn fttr_cross_join_full_telemetry_olt_rx_null_and_capabilities_elevation() {
         sys.join("tmp/zte-fttr-status.json"),
         r#"{"hw_ready":true,"onus":[{
             "onu_id":2,
-            "sn":"3930423942A6D88E",
+            "sn":"3032303000002760",
             "alias":"客厅从光猫",
             "model":"ZXEN G2760",
             "online":true,
@@ -2039,7 +2039,7 @@ fn fttr_cross_join_full_telemetry_olt_rx_null_and_capabilities_elevation() {
     // Top-level olt_rx_supported:false forces olt_rx_dbm to null even when numeric value > -39.9
     fs::write(
         sys.join("tmp/zte-fttr-status.json"),
-        r#"{"hw_ready":true,"olt_rx_supported":false,"onus":[{"onu_id":2,"sn":"3930423942A6D88E","online":true,"olt_rx_dbm":-18.5,"unis":[]}]}"#,
+        r#"{"hw_ready":true,"olt_rx_supported":false,"onus":[{"onu_id":2,"sn":"3032303000002760","online":true,"olt_rx_dbm":-18.5,"unis":[]}]}"#,
     )
     .unwrap();
     let resp2 = handle_wireless_mesh_get(Some(&sys), &board);
@@ -2055,7 +2055,7 @@ fn fttr_cross_join_full_telemetry_olt_rx_null_and_capabilities_elevation() {
     // Valid olt_rx_dbm (> -39.9 and olt_rx_supported != false) is preserved
     fs::write(
         sys.join("tmp/zte-fttr-status.json"),
-        r#"{"hw_ready":true,"olt_rx_supported":true,"onus":[{"onu_id":2,"sn":"3930423942A6D88E","online":true,"olt_rx_dbm":-19.25,"unis":[]}]}"#,
+        r#"{"hw_ready":true,"olt_rx_supported":true,"onus":[{"onu_id":2,"sn":"3032303000002760","online":true,"olt_rx_dbm":-19.25,"unis":[]}]}"#,
     )
     .unwrap();
     let resp3 = handle_wireless_mesh_get(Some(&sys), &board);
@@ -2281,7 +2281,7 @@ fn node_action_zmesh_rpc_validation_and_frames_dump() {
             let _ = rdr.read_line(&mut line);
             cap_srv.lock().unwrap().push(line.clone());
             let resp = if line.contains("zmesh.debug.frames") {
-                r#"{"jsonrpc":"2.0","id":1,"result":{"count":2,"frames":[{"ts_ms":1001,"dir":"rx","ethertype":"0x893a","msg_type":"0x000b","al_mac":"90:b9:42:a6:d8:8e","hex":"0000000b00010080"},{"ts_ms":1002,"dir":"tx","ethertype":"0x893a","msg_type":"0x8003","al_mac":"90:b9:42:a6:d8:8e","hex":"0000800300020080"}]}}"#
+                r#"{"jsonrpc":"2.0","id":1,"result":{"count":2,"frames":[{"ts_ms":1001,"dir":"rx","ethertype":"0x893a","msg_type":"0x000b","al_mac":"02:00:00:00:27:60","hex":"0000000b00010080"},{"ts_ms":1002,"dir":"tx","ethertype":"0x893a","msg_type":"0x8003","al_mac":"02:00:00:00:27:60","hex":"0000800300020080"}]}}"#
             } else {
                 r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true,"action":"dispatched"}}"#
             };
@@ -2295,16 +2295,16 @@ fn node_action_zmesh_rpc_validation_and_frames_dump() {
     // 1. Valid set_radio, channel_pref_query, map_policy, assoc_ctrl, steer, wireless_sync, led, frames_dump,
     //    plus UI aliases util_threshold_pct and validity_s
     let valid_reqs = [
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"5G","channel":36,"bw_mhz":80,"txpower":90}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"channel_pref_query","band":"5g"}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","rssi_2g":-78,"rssi_5g":-70,"report_interval_s":30,"chan_util_thresh":80}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","bssid":"90:b9:42:a6:d8:8f","block":true,"validity_sec":60}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36","dst_bssid":"aa:bb:cc:dd:ee:11","disassoc_imminent":true}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"wireless_sync"}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"led","enabled":false}"#,
-        r#"{"action":"frames_dump","al_mac":"90:b9:42:a6:d8:8e"}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","rssi_2g":-76,"rssi_5g":-72,"report_interval_s":30,"util_threshold_pct":75}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","block":true,"validity_s":180}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"set_radio","band":"5G","channel":36,"bw_mhz":80,"txpower":90}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"channel_pref_query","band":"5g"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"map_policy","rssi_2g":-78,"rssi_5g":-70,"report_interval_s":30,"chan_util_thresh":80}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","bssid":"02:00:00:00:27:61","block":true,"validity_sec":60}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36","dst_bssid":"aa:bb:cc:dd:ee:11","disassoc_imminent":true}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"wireless_sync"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"led","enabled":false}"#,
+        r#"{"action":"frames_dump","al_mac":"02:00:00:00:27:60"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"map_policy","rssi_2g":-76,"rssi_5g":-72,"report_interval_s":30,"util_threshold_pct":75}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","block":true,"validity_s":180}"#,
     ];
     for (idx, body) in valid_reqs.iter().enumerate() {
         let r = handle_wireless_mesh_post(&make_req(body), Some(&sys), &tx, &board, "na-ok");
@@ -2324,18 +2324,18 @@ fn node_action_zmesh_rpc_validation_and_frames_dump() {
 
     // 2. Strict validation rejects malformed inputs before touching the socket
     for bad in [
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"7g","channel":36}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"2g","channel":36}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"2g","bw_mhz":80}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"set_radio","band":"5g","txpower":101}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","rssi_5g":10}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","report_interval_s":300}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"map_policy","chan_util_thresh":256}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36"}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"bad-mac","block":true}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","block":true,"validity_sec":70000}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36"}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36","dst_bssid":"aa:bb:cc:dd:ee:11","disassoc_imminent":"yes"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"set_radio","band":"7g","channel":36}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"set_radio","band":"2g","channel":36}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"set_radio","band":"2g","bw_mhz":80}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"set_radio","band":"5g","txpower":101}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"map_policy","rssi_5g":10}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"map_policy","report_interval_s":300}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"map_policy","chan_util_thresh":256}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"assoc_ctrl","sta_mac":"bad-mac","block":true}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"assoc_ctrl","sta_mac":"ea:08:a1:c2:45:36","block":true,"validity_sec":70000}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"steer","sta_mac":"ea:08:a1:c2:45:36","dst_bssid":"aa:bb:cc:dd:ee:11","disassoc_imminent":"yes"}"#,
         r#"{"action":"frames_dump","al_mac":"not-a-mac"}"#,
     ] {
         let r = handle_wireless_mesh_post(&make_req(bad), Some(&sys), &tx, &board, "na-bad");
@@ -2365,7 +2365,7 @@ fn node_action_zmesh_rpc_validation_and_frames_dump() {
     assert!(reqs[5].contains(r#""action":"wireless_sync""#), "{}", reqs[5]);
     assert!(reqs[6].contains(r#""action":"led_off""#), "{}", reqs[6]);
     assert!(reqs[7].contains(r#""method":"zmesh.debug.frames""#), "{}", reqs[7]);
-    assert!(reqs[7].contains(r#""al_mac":"90:b9:42:a6:d8:8e""#), "{}", reqs[7]);
+    assert!(reqs[7].contains(r#""al_mac":"02:00:00:00:27:60""#), "{}", reqs[7]);
     assert!(reqs[8].contains(r#""chan_util_thresh":75"#), "{}", reqs[8]);
     assert!(reqs[9].contains(r#""validity_sec":180"#), "{}", reqs[9]);
 
@@ -2389,7 +2389,7 @@ fn fttr_node_action_routing_and_non_fttr_reboot_fallback() {
     .unwrap();
     fs::write(
         sys.join("tmp/zte-fttr-status.json"),
-        r#"{"hw_ready":true,"onus":[{"onu_id":3,"sn":"3930423942A6D88E","model":"ZXEN G2760","online":true,"unis":[]}]}"#,
+        r#"{"hw_ready":true,"onus":[{"onu_id":3,"sn":"3032303000002760","model":"ZXEN G2760","online":true,"unis":[]}]}"#,
     )
     .unwrap();
 
@@ -2413,7 +2413,7 @@ fn fttr_node_action_routing_and_non_fttr_reboot_fallback() {
             cap_srv.lock().unwrap().push(line.clone());
             let resp = if line.contains("zmesh.nodes.list") {
                 r#"{"jsonrpc":"2.0","id":1,"result":{"count":2,"nodes":[
-                    {"node_id":"fttr-3","al_mac":"90:b9:42:a6:d8:8e","gpon_sn":"0130090B942A6D88E","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","online":true},
+                    {"node_id":"fttr-3","al_mac":"02:00:00:00:27:60","gpon_sn":"ZTEG00002760","proto_id":"zte_oem","backhaul_type":"fttr","backhaul_port":"fttr0","online":true},
                     {"node_id":"owrt-1","al_mac":"aa:bb:cc:dd:ee:99","proto_id":"owrt_ubus","backhaul_type":"ethernet","backhaul_port":"lan2","online":true}
                 ]}}"#
             } else {
@@ -2429,58 +2429,58 @@ fn fttr_node_action_routing_and_non_fttr_reboot_fallback() {
     // 1. All FTTR actions resolved by al_mac -> routed to zte.fttr (NOT zmeshd.sock!)
     let fttr_cases = [
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"reboot"}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"reboot"}"#,
             "omci_reboot",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"re_register"}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"re_register"}"#,
             "reboot_onu",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"isolate"}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"isolate"}"#,
             "isolate_onu",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"unisolate"}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"unisolate"}"#,
             "unisolate_onu",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"mib_reset"}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"mib_reset"}"#,
             "mib_reset",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"mib_upload_ro"}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"mib_upload_ro"}"#,
             "mib_upload_ro",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"refresh_alarms"}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"refresh_alarms"}"#,
             "refresh_alarms",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_admin","port":1,"admin_locked":true}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"uni_admin","port":1,"admin_locked":true}"#,
             "uni_admin",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":2,"speed_mode":"1000m","duplex":"full","vlan_id":20}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"uni_config","port":2,"speed_mode":"1000m","duplex":"full","vlan_id":20}"#,
             "uni_config",
             3u64,
         ),
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"onu_rate_limit","us_kbps":200000,"ds_kbps":500000}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"onu_rate_limit","us_kbps":200000,"ds_kbps":500000}"#,
             "onu_rate_limit",
             3u64,
         ),
         // Explicit onu_id overrides lookup
         (
-            r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"refresh_alarms","onu_id":7}"#,
+            r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"refresh_alarms","onu_id":7}"#,
             "refresh_alarms",
             7u64,
         ),
@@ -2545,13 +2545,13 @@ fn fttr_node_action_routing_and_non_fttr_reboot_fallback() {
 
     // 4. FTTR action parameter validation guards (400)
     for bad in [
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_admin","port":0,"admin_locked":true}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_admin","port":1}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":1}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":1,"duplex":"invalid"}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"uni_config","port":1,"vlan_id":5000}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"onu_rate_limit"}"#,
-        r#"{"action":"node_action","al_mac":"90:b9:42:a6:d8:8e","node_action":"onu_rate_limit","us_kbps":-5}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"uni_admin","port":0,"admin_locked":true}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"uni_admin","port":1}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"uni_config","port":1}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"uni_config","port":1,"duplex":"invalid"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"uni_config","port":1,"vlan_id":5000}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"onu_rate_limit"}"#,
+        r#"{"action":"node_action","al_mac":"02:00:00:00:27:60","node_action":"onu_rate_limit","us_kbps":-5}"#,
     ] {
         let r = handle_wireless_mesh_post(&make_req(bad), Some(&sys), &tx, &board, "fttr-bad");
         assert_eq!(r.status, 400, "{bad} -> {}", String::from_utf8_lossy(&r.body));

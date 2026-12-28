@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 use zte_sqm_ctl::parse::{format_mac_str, parse_mac_str};
 use zte_sys::json::JsonWriter;
@@ -31,7 +30,7 @@ use super::network::{
 use super::pon::{read_pon_shm_and_touch, read_pon_shm_readonly};
 use super::system::{
     parse_zram_mm_stat, read_device_compat_and_model, read_memory_info, read_os_desc,
-    read_overlay_kb, read_usb_mount, sample_cpu_pct,
+    read_overlay_kb, read_soc_temp_c_in, read_usb_mount, sample_cpu_pct,
 };
 use super::wireless::{fetch_wifi_clients_map, netdev_is_wireless, wifi_ifname_bands, WifiClientInfo};
 
@@ -47,6 +46,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.kv_u64("ts_ms", now_ms);
 
     // 1. Device identity & storage
+    let board = crate::snapshot::BoardCapabilities::detect(None);
     let (compat, model) = read_device_compat_and_model();
     let os_desc = read_os_desc();
     let kernel = read_line_trimmed("/proc/sys/kernel/osrelease").unwrap_or_default();
@@ -77,10 +77,6 @@ fn build_pon_home_json_in_process() -> Option<String> {
             snap.map_or(0, |s| s.sys_cpu_cur_khz as u64)
         }
     };
-    let cpu1_khz = {
-        let c1 = read_u64_file("/sys/devices/system/cpu/cpu1/cpufreq/scaling_cur_freq", 0);
-        if c1 != 0 { c1 } else { cpu0_khz }
-    };
     let min_khz = {
         let m0 = read_u64_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", 0);
         if m0 != 0 {
@@ -106,6 +102,17 @@ fn build_pon_home_json_in_process() -> Option<String> {
         .or_else(|| read_line_trimmed("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor"))
         .unwrap_or_else(|| snap.map_or_else(String::new, |s| cstr_from_buf(&s.sys_cpu_gov).to_string()));
     let pct = sample_cpu_pct(now_ms);
+    let cpu_cores = (pct.core_count as usize).max(board.cpu_cores as usize).max(2);
+    let mut per_core_khz: Vec<u64> = Vec::with_capacity(cpu_cores);
+    for idx in 0..cpu_cores {
+        let khz = read_u64_file(
+            &format!("/sys/devices/system/cpu/cpu{idx}/cpufreq/scaling_cur_freq"),
+            0,
+        );
+        let khz = if khz != 0 { khz } else { cpu0_khz };
+        per_core_khz.push(khz);
+    }
+    let cpu1_khz = per_core_khz.get(1).copied().unwrap_or(cpu0_khz);
     let (load1, load5, load15) = read_line_trimmed("/proc/loadavg")
         .and_then(|l| {
             let mut it = l.split_ascii_whitespace();
@@ -124,13 +131,30 @@ fn build_pon_home_json_in_process() -> Option<String> {
         });
 
     w.key_obj("cpu");
+    w.kv_u64("core_count", cpu_cores as u64);
     w.kv_u64("cpu0_khz", cpu0_khz);
     w.kv_u64("cpu1_khz", cpu1_khz);
+    w.key_arr("per_core_khz");
+    for &khz in &per_core_khz {
+        w.val_u64(khz);
+    }
+    w.end_arr();
     w.kv_u64("min_khz", min_khz);
     w.kv_u64("max_khz", max_khz);
     w.kv_str("governor", &gov);
     w.kv_u64("cpu0_pct", pct.cpu0_pct as u64);
     w.kv_u64("cpu1_pct", pct.cpu1_pct as u64);
+    w.kv_u64("core_count", pct.per_core_pct.len().max(2) as u64);
+    w.key_arr("per_core_pct");
+    for &p in &pct.per_core_pct {
+        w.val_u64(p as u64);
+    }
+    w.end_arr();
+    w.key_arr("cores_pct");
+    for &p in &pct.per_core_pct {
+        w.val_u64(p as u64);
+    }
+    w.end_arr();
     w.kv_u64("total_pct", pct.total_pct as u64);
     w.kv_u64("sirq_pct", pct.sirq_pct as u64);
     w.kv_u64("irq_pct", pct.irq_pct as u64);
@@ -178,29 +202,30 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.end_obj();
 
     // 4. Thermal
+    let fallback_wifi_temps = if snap.as_ref().is_none_or(|s| s.sys_temp_wifi5_x10 <= -1000 || s.sys_temp_wifi24_x10 <= -1000) {
+        read_hwmon_wifi_temps(None)
+    } else {
+        (None, None)
+    };
     w.key_obj("thermal");
     if let Some(s) = snap.as_ref().filter(|s| s.sys_temp_cpu_x10 > -1000) {
         w.kv_f64("soc_c", s.sys_temp_cpu_x10 as f64 / 10.0, 1);
+    } else if let Some(c) = read_soc_temp_c_in(None) {
+        w.kv_f64("soc_c", c, 1);
     } else {
-        let mdeg = read_i32_file("/sys/class/thermal/thermal_zone0/temp", -999_999);
-        if mdeg > -100_000 && mdeg < 200_000 {
-            let tenths = if mdeg >= 0 {
-                (mdeg + 50) / 100
-            } else {
-                (mdeg - 50) / 100
-            };
-            w.kv_f64("soc_c", tenths as f64 / 10.0, 1);
-        } else {
-            w.kv_null("soc_c");
-        }
+        w.kv_null("soc_c");
     }
     if let Some(s) = snap.as_ref().filter(|s| s.sys_temp_wifi5_x10 > -1000) {
         w.kv_f64("wifi5_c", s.sys_temp_wifi5_x10 as f64 / 10.0, 1);
+    } else if let Some(t5) = fallback_wifi_temps.1 {
+        w.kv_f64("wifi5_c", t5, 1);
     } else {
         w.kv_null("wifi5_c");
     }
     if let Some(s) = snap.as_ref().filter(|s| s.sys_temp_wifi24_x10 > -1000) {
         w.kv_f64("wifi24_c", s.sys_temp_wifi24_x10 as f64 / 10.0, 1);
+    } else if let Some(t24) = fallback_wifi_temps.0 {
+        w.kv_f64("wifi24_c", t24, 1);
     } else {
         w.kv_null("wifi24_c");
     }
@@ -212,6 +237,11 @@ fn build_pon_home_json_in_process() -> Option<String> {
     w.end_obj();
 
     // 5. PON
+    let taurus_pon = if snap.is_none() && super::taurus::has_taurus_pon_node(None) {
+        super::taurus::collect_taurus_pon_detail(None)
+    } else {
+        None
+    };
     w.key_obj("pon");
     if let Some(s) = snap.as_ref() {
         w.kv_bool("present", s.drv_present != 0);
@@ -239,6 +269,33 @@ fn build_pon_home_json_in_process() -> Option<String> {
         } else {
             w.kv_null("loid_auth_status");
         }
+    } else if let Some(tp) = taurus_pon.as_ref() {
+        let ready = tp.o_state == "O5" || tp.o_state == "EPON_LINK_UP";
+        w.kv_bool("present", true);
+        w.kv_str("mode", &tp.mode);
+        w.kv_str("state", &tp.o_state_label);
+        w.kv_u64("state_num", if ready { 5 } else { 1 });
+        match tp.rx_dbm {
+            Some(v) => w.kv_f64("rx_dbm", v, 2),
+            None => w.kv_null("rx_dbm"),
+        }
+        match tp.tx_dbm {
+            Some(v) => w.kv_f64("tx_dbm", v, 2),
+            None => w.kv_null("tx_dbm"),
+        }
+        match tp.bias_ma {
+            Some(v) => w.kv_f64("bias_ma", v, 2),
+            None => w.kv_null("bias_ma"),
+        }
+        w.kv_str("olt_vendor", "");
+        w.kv_str("vendor", &tp.bosa_model);
+        w.kv_str(
+            "onu_id",
+            &tp.onu_id.map(|v| v.to_string()).unwrap_or_default(),
+        );
+        w.kv_u64("eqd", tp.eqd.unwrap_or(0));
+        w.kv_bool("service_ready", ready);
+        w.kv_null("loid_auth_status");
     } else {
         w.kv_bool("present", false);
         w.kv_str("mode", "");
@@ -547,6 +604,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
         w.kv_u64("stas", wifi_woe.stas);
         w.kv_bool("ap5_up", (bands & 0x02) != 0);
         w.kv_bool("ap24_up", (bands & 0x01) != 0);
+        w.kv_bool("ap6_up", (bands & 0x04) != 0);
         w.end_obj();
 
         let engines = build_hardware_engines_telemetry(
@@ -587,23 +645,37 @@ fn build_pon_home_json_in_process() -> Option<String> {
         w.end_obj();
 
         let wan_known = !ifname.is_empty();
-        let pon_online = snap.as_ref().is_some_and(|s| {
-            if s.drv_present == 0 {
-                return false;
-            }
-            if s.onu_state_num == 5 || s.service_ready != 0 {
-                return true;
-            }
-            let st = cstr_from_buf(&s.onu_state_str);
-            st.starts_with("O5") || st.starts_with("o5") || st == "EPON_LINK_UP"
-        });
+        let pon_online = snap
+            .as_ref()
+            .is_some_and(|s| {
+                if s.drv_present == 0 {
+                    return false;
+                }
+                if s.onu_state_num == 5 || s.service_ready != 0 {
+                    return true;
+                }
+                let st = cstr_from_buf(&s.onu_state_str);
+                st.starts_with("O5") || st.starts_with("o5") || st == "EPON_LINK_UP"
+            })
+            || taurus_pon.as_ref().is_some_and(|tp| {
+                tp.o_state == "O5" || tp.o_state == "EPON_LINK_UP"
+            });
         let wan_up = up && has_default;
         let net_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
         let br_wb_up = Path::new("/sys/class/net/br-wan-bridge").exists()
             && netdev_is_up("br-wan-bridge", false);
         let bridge_mode = is_optical_bridge_active(&net_uci, br_wb_up);
-        let (internet_up, reason) =
-            compute_internet_verdict(wan_known, wan_up, pon_online, bridge_mode, br_wb_up);
+        let has_pon_hw = board.has_pon
+            && (snap.as_ref().is_some_and(|s| s.drv_present != 0)
+                || crate::domains_net::has_pon_hardware_node(None));
+        let (internet_up, reason) = compute_internet_verdict_with_pon(
+            wan_known,
+            wan_up,
+            pon_online,
+            bridge_mode,
+            br_wb_up,
+            has_pon_hw,
+        );
         w.key_obj("internet");
         w.kv_bool("up", internet_up);
         w.kv_str("reason", reason);
@@ -614,7 +686,7 @@ fn build_pon_home_json_in_process() -> Option<String> {
         w.end_obj();
     }
 
-    // 10. Physical 6-port matrix
+    // 10. Physical port matrix (SHM on ZTE ONTs, dynamic sysfs port layout on BPI-R4 / x86_64)
     w.key_arr("ports");
     if let Some(s) = snap.as_ref() {
         let count = (s.port_count as usize).min(ZTE_PON_SHM_MAX_PORTS);
@@ -639,34 +711,35 @@ fn build_pon_home_json_in_process() -> Option<String> {
             w.end_obj();
         }
     } else {
-        let names = ["pon", "lan1", "lan2", "lan3", "lan4", "lan5"];
-        let caps = ["10G/2.5G", "2.5G", "1G", "1G", "1G", "1G"];
-        for (name, cap) in names.iter().zip(caps.iter()) {
-            let base = format!("/sys/class/net/{name}");
-            if !Path::new(&base).exists() {
-                continue;
+        let ports = collect_sysfs_ports(None, &board);
+        if !ports.is_empty() {
+            for pt in ports {
+                w.begin_obj();
+                w.kv_str("name", &pt.name);
+                w.kv_str("cap", &pt.cap);
+                w.kv_bool("up", pt.up);
+                w.kv_u64("speed", pt.speed);
+                w.kv_str("duplex", &pt.duplex);
+                w.kv_u64("rx_bps", 0);
+                w.kv_u64("tx_bps", 0);
+                w.kv_u64("rx_bytes", pt.rx_bytes);
+                w.kv_u64("tx_bytes", pt.tx_bytes);
+                w.end_obj();
             }
-            let up = read_i32_file(&format!("{base}/carrier"), 0) == 1;
-            let spd = if up {
-                read_i32_file(&format!("{base}/speed"), 0).max(0) as u64
-            } else {
-                0
-            };
-            let duplex =
-                read_line_trimmed(&format!("{base}/duplex")).unwrap_or_else(|| "unknown".into());
-            let rxb = read_u64_file(&format!("{base}/statistics/rx_bytes"), 0);
-            let txb = read_u64_file(&format!("{base}/statistics/tx_bytes"), 0);
-            w.begin_obj();
-            w.kv_str("name", name);
-            w.kv_str("cap", cap);
-            w.kv_bool("up", up);
-            w.kv_u64("speed", spd);
-            w.kv_str("duplex", &duplex);
-            w.kv_u64("rx_bps", 0);
-            w.kv_u64("tx_bps", 0);
-            w.kv_u64("rx_bytes", rxb);
-            w.kv_u64("tx_bytes", txb);
-            w.end_obj();
+        } else {
+            for pt in discover_home_ports_in(None) {
+                w.begin_obj();
+                w.kv_str("name", &pt.name);
+                w.kv_str("cap", &pt.cap);
+                w.kv_bool("up", pt.up);
+                w.kv_u64("speed", pt.speed);
+                w.kv_str("duplex", &pt.duplex);
+                w.kv_u64("rx_bps", 0);
+                w.kv_u64("tx_bps", 0);
+                w.kv_u64("rx_bytes", pt.rx_bytes);
+                w.kv_u64("tx_bytes", pt.tx_bytes);
+                w.end_obj();
+            }
         }
     }
     w.end_arr();
@@ -736,44 +809,11 @@ pub fn fetch_pon_home_json(sysroot: Option<&Path>) -> Option<String> {
     })
 }
 
-/// Enrich a 1 Hz blackbox `RawBlackboxInput` with genuine O(1) CPU, SoftIRQ, zRAM, thermal,
+/// Enrich a 1 Hz blackbox `RawBlackboxInput` with genuine O(1) zRAM, thermal,
 /// WAN throughput, and read-only PON optical power readings (strictly zero-fork, zero NAND write,
 /// and zero SHM viewer-heartbeat touch).
 pub fn enrich_blackbox_raw_o1(raw: &mut zwrt_flight::RawBlackboxInput) {
-    // 1. CPU total & SoftIRQ percentage (x10) via O(1) `/proc/stat` first-line delta
-    static BB_CPU_PREV: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
-    if let Some(first) = read_line_trimmed("/proc/stat") {
-        if first.starts_with("cpu ") {
-            let nums: Vec<u64> = first
-                .split_ascii_whitespace()
-                .skip(1)
-                .filter_map(|t| t.parse::<u64>().ok())
-                .collect();
-            if nums.len() >= 7 {
-                let total: u64 = nums.iter().copied().sum();
-                let idle_all = nums[3].saturating_add(nums[4]);
-                let softirq = nums[6];
-                let mut prev = BB_CPU_PREV
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some((pt, pi, ps)) = *prev {
-                    let dt = total.saturating_sub(pt);
-                    if dt > 0 {
-                        let di = idle_all.saturating_sub(pi);
-                        let ds = softirq.saturating_sub(ps);
-                        let busy = dt.saturating_sub(di);
-                        let cpu_x10 = ((busy.saturating_mul(1000)) / dt).min(1000) as u16;
-                        let sirq_x10 = ((ds.saturating_mul(1000)) / dt).min(1000) as u16;
-                        raw.cpu_total_x10 = Some(cpu_x10);
-                        raw.cpu_softirq_x10 = Some(sirq_x10);
-                    }
-                }
-                *prev = Some((total, idle_all, softirq));
-            }
-        }
-    }
-
+    // CPU and per-core SoftIRQ deltas now share a single /proc/stat read in LiveSampler.
     // 2. zRAM physical memory used (KiB) via O(1) `/sys/block/zram0/mm_stat`
     if let Some(line) = read_line_trimmed("/sys/block/zram0/mm_stat") {
         if let Some((_, _, phys_bytes, _, _)) = parse_zram_mm_stat(&line) {
@@ -1242,6 +1282,95 @@ struct WoeEngineInfo {
     errors: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HomePortEntry {
+    name: String,
+    cap: String,
+    up: bool,
+    speed: u64,
+    duplex: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
+/// Discover physical ports for the dashboard matrix: uses canonical ZTE `pon`/`lan1..lan5`
+/// order when present, and falls back to dynamically discovered `eth0..ethN` / `enp*` NICs
+/// on generic `x86_64` / non-ZTE platforms.
+fn discover_home_ports_in(sysroot: Option<&Path>) -> Vec<HomePortEntry> {
+    let mut out = Vec::new();
+    let zte_names = ["pon", "lan1", "lan2", "lan3", "lan4", "lan5"];
+    let zte_caps = ["10G/2.5G", "2.5G", "1G", "1G", "1G", "1G"];
+    for (name, cap) in zte_names.iter().zip(zte_caps.iter()) {
+        let base = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{name}"));
+        if !base.exists() {
+            continue;
+        }
+        let up = fs::read_to_string(base.join("carrier"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+            == 1;
+        let speed = if up {
+            fs::read_to_string(base.join("speed"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0)
+                .map(|v| v as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let duplex = fs::read_to_string(base.join("duplex"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
+        let rx_bytes = fs::read_to_string(base.join("statistics/rx_bytes"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let tx_bytes = fs::read_to_string(base.join("statistics/tx_bytes"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        out.push(HomePortEntry {
+            name: (*name).to_string(),
+            cap: (*cap).to_string(),
+            up,
+            speed,
+            duplex,
+            rx_bytes,
+            tx_bytes,
+        });
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    for nic in crate::snapshot::discover_physical_nics(sysroot) {
+        let base = resolve_in_sysroot(sysroot, &format!("/sys/class/net/{}", nic.name));
+        let rx_bytes = fs::read_to_string(base.join("statistics/rx_bytes"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let tx_bytes = fs::read_to_string(base.join("statistics/tx_bytes"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let cap = nic.speed_cap_label().to_string();
+        out.push(HomePortEntry {
+            name: nic.name,
+            cap,
+            up: nic.up,
+            speed: nic.speed_mbps,
+            duplex: nic.duplex,
+            rx_bytes,
+            tx_bytes,
+        });
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SecEngineInfo {
     present: bool,
@@ -1249,6 +1378,7 @@ struct SecEngineInfo {
     active: bool,
     hw_packets: u64,
     hw_errors: u64,
+    aes_ni: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1462,6 +1592,56 @@ fn read_woe_ps_text(sysroot: Option<&Path>) -> Option<String> {
     None
 }
 
+fn read_hwmon_wifi_temps(sysroot: Option<&Path>) -> (Option<f64>, Option<f64>) {
+    let hwmon_dir = resolve_in_sysroot(sysroot, "/sys/class/hwmon");
+    let Ok(rd) = fs::read_dir(&hwmon_dir) else {
+        return (None, None);
+    };
+    let mut entries: Vec<_> = rd
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("hwmon"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut t24: Option<f64> = None;
+    let mut t5: Option<f64> = None;
+    for ent in entries {
+        let dir = ent.path();
+        let Ok(name_raw) = fs::read_to_string(dir.join("name")) else {
+            continue;
+        };
+        let name = name_raw.trim();
+        let Ok(temp_raw) = fs::read_to_string(dir.join("temp1_input")) else {
+            continue;
+        };
+        let Ok(mdeg) = temp_raw.trim().parse::<i32>() else {
+            continue;
+        };
+        if mdeg <= -100_000 || mdeg >= 200_000 {
+            continue;
+        }
+        let tenths = if mdeg >= 0 {
+            (mdeg + 50) / 100
+        } else {
+            (mdeg - 50) / 100
+        };
+        let deg_c = tenths as f64 / 10.0;
+        match name {
+            "mt7996_phy0.0" if t24.is_none() => t24 = Some(deg_c),
+            "mt7996_phy0.1" if t5.is_none() => t5 = Some(deg_c),
+            "ath12k_hwmon" => {
+                if t24.is_none() {
+                    t24 = Some(deg_c);
+                } else if t5.is_none() {
+                    t5 = Some(deg_c);
+                }
+            }
+            _ => {}
+        }
+    }
+    (t24, t5)
+}
+
 fn read_wifi_woe_info(sysroot: Option<&Path>) -> WifiWoeInfo {
     let wifi_path = resolve_in_sysroot(sysroot, "/sys/kernel/debug/zx279133_wifi");
     let (woe_enabled, mode, stas, wifi_ps_errors) = match fs::read_to_string(&wifi_path) {
@@ -1474,7 +1654,23 @@ fn read_wifi_woe_info(sysroot: Option<&Path>) -> WifiWoeInfo {
             let errs = parse_wifi_debug_errors(&text);
             (en, mode, stas, errs)
         }
-        Err(_) => (false, String::new(), 0, 0),
+        Err(_) => {
+            let wfo = super::taurus::read_taurus_wfo_status(sysroot);
+            if wfo.wfo_present {
+                return WifiWoeInfo {
+                    woe_enabled: wfo.wfo_active,
+                    mode: "rtl9617c-wfo".to_string(),
+                    stas: wfo.peers,
+                    errors: wfo.errors,
+                };
+            }
+            let mtk = crate::snapshot::read_mtk_wed_stats(sysroot);
+            if mtk.wed_present || mtk.wed_enabled {
+                (mtk.wed_enabled, "mtk-wed".to_string(), 0, 0)
+            } else {
+                (false, String::new(), 0, 0)
+            }
+        }
     };
     let woe_ps_errors = read_woe_ps_text(sysroot)
         .as_deref()
@@ -1572,28 +1768,110 @@ fn read_sec_engine_info(sysroot: Option<&Path>) -> SecEngineInfo {
         "/sys/kernel/debug/zx279133-ipsec/stats",
     ))
     .ok();
-    let present = dev_present || stats_text.is_some();
-    if !present {
-        return SecEngineInfo::default();
+    let bttl_present = dev_present || stats_text.is_some();
+    if bttl_present {
+        let (hw_enabled, hw_packets, hw_errors, has_counters) = stats_text
+            .as_deref()
+            .map(parse_sec_stats_text)
+            .unwrap_or_default();
+        let active = hw_packets > 0 || (hw_enabled && xfrm_tunnel_is_up(sysroot));
+        return SecEngineInfo {
+            present: true,
+            has_counters,
+            active,
+            hw_packets,
+            hw_errors,
+            aes_ni: false,
+        };
     }
-    let (hw_enabled, hw_packets, hw_errors, has_counters) = stats_text
-        .as_deref()
-        .map(parse_sec_stats_text)
-        .unwrap_or_default();
-    let active = hw_packets > 0 || (hw_enabled && xfrm_tunnel_is_up(sysroot));
-    SecEngineInfo {
-        present,
-        has_counters,
-        active,
-        hw_packets,
-        hw_errors,
+
+    // Realtek Taurus PE IPsec crypto engine (0x90500000 Crypto DMA)
+    let pe = super::taurus::read_taurus_pe_status(sysroot);
+    let pe_crypto_ready = pe.cores.iter().any(|c| c.crypto_owned || c.crypto_armed);
+    if pe_crypto_ready {
+        return SecEngineInfo {
+            present: true,
+            has_counters: true,
+            active: pe.total_crypto_ops > 0 || xfrm_tunnel_is_up(sysroot),
+            hw_packets: pe.total_crypto_ops,
+            hw_errors: pe.total_crypto_errs,
+            aes_ni: false,
+        };
     }
+
+    // Non-ZTE fallback: detect built-in ARMv8-CE / AES-NI via `/proc/crypto` (prefers ARMv8-CE
+    // on MediaTek MT7988A / BPI-R4 instead of buggy upstream `safexcel`) or `/proc/cpuinfo`.
+    let proc_crypto = fs::read_to_string(resolve_in_sysroot(sysroot, "/proc/crypto")).ok();
+    if let Some(ref text) = proc_crypto {
+        let backend = ferro_ipsec::status::detect_proc_crypto_backend(text);
+        if matches!(backend, "armv8_ce" | "aes_ni" | "mtk_eip197") {
+            return SecEngineInfo {
+                present: true,
+                has_counters: false,
+                active: xfrm_tunnel_is_up(sysroot),
+                hw_packets: 0,
+                hw_errors: 0,
+                aes_ni: backend == "aes_ni",
+            };
+        }
+        if ferro_ipsec::status::has_armv8_ce_crypto(text) {
+            return SecEngineInfo {
+                present: true,
+                has_counters: false,
+                active: xfrm_tunnel_is_up(sysroot),
+                hw_packets: 0,
+                hw_errors: 0,
+                aes_ni: false,
+            };
+        }
+    }
+    if crate::snapshot::detect_aes_ni(sysroot) {
+        return SecEngineInfo {
+            present: true,
+            has_counters: false,
+            active: xfrm_tunnel_is_up(sysroot),
+            hw_packets: 0,
+            hw_errors: 0,
+            aes_ni: true,
+        };
+    }
+    SecEngineInfo::default()
 }
 
 /// Same O(1) sources as the dashboard. Do not substitute hardware limits or
 /// zero activity when sysfs/debugfs is unavailable.
+#[cfg(test)]
 pub(crate) fn write_npu_summary(w: &mut JsonWriter, sysroot: Option<&Path>) {
-    let offload = read_offload_summary_info(sysroot);
+    write_npu_summary_for_board(w, sysroot, None);
+}
+
+pub(crate) fn write_npu_summary_for_board(
+    w: &mut JsonWriter,
+    sysroot: Option<&Path>,
+    fallback_crypto_backend: Option<&str>,
+) {
+    let mut offload = read_offload_summary_info(sysroot);
+    let taurus_fe = if !offload.present {
+        super::taurus::read_taurus_fe_offload(sysroot)
+    } else {
+        super::taurus::TaurusFeOffload::default()
+    };
+    let taurus_pe = if !offload.present {
+        super::taurus::read_taurus_pe_status(sysroot)
+    } else {
+        super::taurus::TaurusPeStatus::default()
+    };
+    if !offload.present && (taurus_fe.present || taurus_pe.present) {
+        offload = OffloadSummaryInfo {
+            present: true,
+            ready: Some(taurus_fe.present || taurus_pe.active),
+            zcam_used: taurus_fe
+                .hash_used
+                .or_else(|| taurus_fe.present.then_some(taurus_fe.active_flows))
+                .map(u64::from),
+            zcam_capacity: taurus_fe.hash_capacity.map(u64::from),
+        };
+    }
     let ft = read_flowtable_summary_with_fallback(sysroot, None);
     let sec = read_sec_engine_info(sysroot);
     match offload.ready {
@@ -1616,8 +1894,33 @@ pub(crate) fn write_npu_summary(w: &mut JsonWriter, sysroot: Option<&Path>) {
     w.kv_u64("flowtable_hw", ft.flowtable_hw);
     w.kv_u64("flowtable_total", ft.flowtable_total);
     w.kv_u64("flowtable_hw_pct", u64::from(ft.flowtable_hw_pct));
-    w.kv_bool("bttl_present", sec.present);
-    w.kv_bool("bttl_active", sec.active);
+    let is_bttl = resolve_in_sysroot(sysroot, "/dev/zx279133-sec").exists()
+        || resolve_in_sysroot(sysroot, "/sys/kernel/debug/zx279133-ipsec/stats").exists();
+    let pe_crypto_ready = taurus_pe.cores.iter().any(|c| c.crypto_owned || c.crypto_armed);
+    w.kv_bool("bttl_present", sec.present && (is_bttl || pe_crypto_ready));
+    w.kv_bool("bttl_active", sec.active && (is_bttl || pe_crypto_ready));
+    w.kv_bool("aes_ni", sec.aes_ni);
+    let crypto_backend = if sec.present && is_bttl {
+        "bttl_sec"
+    } else if pe_crypto_ready {
+        "rtl9617c_pe_ipsec"
+    } else if sec.aes_ni {
+        "aes_ni"
+    } else if sec.present {
+        fallback_crypto_backend.unwrap_or("armv8_ce")
+    } else {
+        fallback_crypto_backend.unwrap_or("software")
+    };
+    w.kv_str("crypto_backend", crypto_backend);
+    if taurus_pe.present {
+        w.key("taurus_pe");
+        super::taurus::write_taurus_pe_json(w, &taurus_pe);
+    }
+    let taurus_wfo = super::taurus::read_taurus_wfo_status(sysroot);
+    if taurus_wfo.rtw89_present || taurus_wfo.wfo_present {
+        w.key("taurus_wfo");
+        super::taurus::write_taurus_wfo_json(w, &taurus_wfo);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1631,11 +1934,19 @@ fn build_hardware_engines_telemetry(
     fullcone: u8,
     wifi_woe: &WifiWoeInfo,
 ) -> HardwareEnginesInfo {
+    let mtk_wed = crate::snapshot::read_mtk_wed_stats(sysroot);
     let npu_active = ft_summary.flowtable_hw > 0
+        || mtk_wed.ppe_bind_entries > 0
+        || mtk_wed.wed_enabled
         || match snap {
             Some(s) => s.npu_flow_offload_hw != 0 && offload_info.ready != Some(false),
             None => offload_info.ready == Some(true),
         };
+    let hw_flows = if hw_flows > 0 {
+        hw_flows
+    } else {
+        mtk_wed.ppe_bind_entries as u64
+    };
     let zcam_used = zcam_used_opt.unwrap_or(0);
     let zcam_max = offload_info.zcam_capacity.unwrap_or_else(|| {
         if offload_info.present || zcam_used_opt.is_some() {
@@ -1741,12 +2052,103 @@ fn parse_wifi_debug_line(line: &str) -> (bool, String, u64) {
     (woe_en, mode, stas)
 }
 
-fn compute_internet_verdict(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SysfsPortEntry {
+    pub name: String,
+    pub cap: String,
+    pub up: bool,
+    pub speed: u64,
+    pub duplex: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+fn format_port_cap(kind: &str, max_speed_mbps: u32) -> String {
+    match (kind, max_speed_mbps) {
+        ("sfp", s) if s >= 10000 => "10G SFP+".to_string(),
+        ("sfp", s) if s >= 2500 => "2.5G SFP".to_string(),
+        ("sfp", _) => "1G SFP".to_string(),
+        ("pon", _) => "10G/2.5G".to_string(),
+        (_, s) if s >= 10000 => "10G".to_string(),
+        (_, s) if s >= 2500 => "2.5G".to_string(),
+        _ => "1G".to_string(),
+    }
+}
+
+/// Enumerate physical network ports from `/sys/class/net` according to board capabilities.
+/// On non-ZTE platforms (e.g. Banana Pi BPI-R4), uses dynamically discovered `ports`
+/// instead of hardcoding `pon`/`lan1..lan5`.
+pub(crate) fn collect_sysfs_ports(
+    sysroot: Option<&Path>,
+    board: &crate::snapshot::BoardCapabilities,
+) -> Vec<SysfsPortEntry> {
+    let candidates: Vec<(String, String)> = if !board.ports.is_empty() {
+        board
+            .ports
+            .iter()
+            .map(|p| (p.id.clone(), format_port_cap(p.kind, p.max_mbps)))
+            .collect()
+    } else {
+        [
+            ("pon", "10G/2.5G"),
+            ("lan1", "2.5G"),
+            ("lan2", "1G"),
+            ("lan3", "1G"),
+            ("lan4", "1G"),
+            ("lan5", "1G"),
+        ]
+        .into_iter()
+        .map(|(n, c)| (n.to_string(), c.to_string()))
+        .collect()
+    };
+
+    let mut out = Vec::new();
+    for (name, cap) in candidates {
+        let base_rel = format!("/sys/class/net/{name}");
+        let base_path = resolve_in_sysroot(sysroot, &base_rel);
+        if !base_path.exists() {
+            continue;
+        }
+        let up = read_line_trimmed_in(sysroot, &format!("{base_rel}/carrier"))
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            == 1;
+        let speed = if up {
+            read_line_trimmed_in(sysroot, &format!("{base_rel}/speed"))
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0)
+                .max(0) as u64
+        } else {
+            0
+        };
+        let duplex = read_line_trimmed_in(sysroot, &format!("{base_rel}/duplex"))
+            .unwrap_or_else(|| "unknown".into());
+        let rx_bytes = read_line_trimmed_in(sysroot, &format!("{base_rel}/statistics/rx_bytes"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let tx_bytes = read_line_trimmed_in(sysroot, &format!("{base_rel}/statistics/tx_bytes"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        out.push(SysfsPortEntry {
+            name,
+            cap,
+            up,
+            speed,
+            duplex,
+            rx_bytes,
+            tx_bytes,
+        });
+    }
+    out
+}
+
+fn compute_internet_verdict_with_pon(
     wan_known: bool,
     wan_up: bool,
     pon_online: bool,
     bridge_mode: bool,
     br_wb_up: bool,
+    has_pon: bool,
 ) -> (bool, &'static str) {
     if bridge_mode {
         if !pon_online {
@@ -1759,20 +2161,34 @@ fn compute_internet_verdict(
     } else if wan_known {
         if wan_up {
             (true, "ok")
-        } else if pon_online {
+        } else if pon_online || !has_pon {
             (false, "wan_down")
         } else {
             (false, "pon_offline")
         }
     } else if pon_online {
         (true, "ok")
-    } else {
+    } else if has_pon {
         (false, "pon_offline")
+    } else {
+        (false, "wan_down")
     }
 }
 
 #[cfg(test)]
+fn compute_internet_verdict(
+    wan_known: bool,
+    wan_up: bool,
+    pon_online: bool,
+    bridge_mode: bool,
+    br_wb_up: bool,
+) -> (bool, &'static str) {
+    compute_internet_verdict_with_pon(wan_known, wan_up, pon_online, bridge_mode, br_wb_up, true)
+}
+
+#[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use super::*;
 
     #[test]
@@ -2278,6 +2694,70 @@ mod tests {
         let sec_tunnel = read_sec_engine_info(Some(&dir));
         assert!(sec_tunnel.present);
         assert!(sec_tunnel.active);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn x86_64_home_discovers_eth_ports_aes_ni_and_non_pon_verdict() {
+        let dir = std::env::temp_dir().join(format!("ferro_home_x86_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (name, carrier, speed, rx, tx) in [
+            ("eth0", "1", "2500", "10000", "20000"),
+            ("eth1", "1", "1000", "30000", "40000"),
+            ("eth10", "0", "-1", "0", "0"),
+        ] {
+            let nd = dir.join(format!("sys/class/net/{name}"));
+            fs::create_dir_all(nd.join("statistics")).unwrap();
+            fs::write(nd.join("type"), "1\n").unwrap();
+            fs::write(nd.join("carrier"), format!("{carrier}\n")).unwrap();
+            fs::write(nd.join("speed"), format!("{speed}\n")).unwrap();
+            fs::write(nd.join("duplex"), "full\n").unwrap();
+            fs::write(nd.join("statistics/rx_bytes"), format!("{rx}\n")).unwrap();
+            fs::write(nd.join("statistics/tx_bytes"), format!("{tx}\n")).unwrap();
+        }
+        fs::create_dir_all(dir.join("proc")).unwrap();
+        fs::write(
+            dir.join("proc/cpuinfo"),
+            "processor\t: 0\nflags\t\t: fpu sse4_2 aes\n",
+        )
+        .unwrap();
+
+        let ports = discover_home_ports_in(Some(&dir));
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[0].name, "eth0");
+        assert_eq!(ports[0].cap, "2.5G");
+        assert!(ports[0].up);
+        assert_eq!(ports[0].speed, 2500);
+        assert_eq!(ports[1].name, "eth1");
+        assert_eq!(ports[1].cap, "1G");
+        assert_eq!(ports[2].name, "eth10");
+        assert!(!ports[2].up);
+        assert_eq!(ports[2].cap, "Auto");
+
+        let sec = read_sec_engine_info(Some(&dir));
+        assert!(sec.present);
+        assert!(sec.aes_ni);
+        assert!(!sec.active);
+
+        let mut w = JsonWriter::with_capacity(256);
+        w.begin_obj();
+        write_npu_summary(&mut w, Some(&dir));
+        w.end_obj();
+        let npu_s = w.into_string();
+        assert!(npu_s.contains(r#""aes_ni":true"#), "{npu_s}");
+        assert!(npu_s.contains(r#""crypto_backend":"aes_ni""#), "{npu_s}");
+        assert!(npu_s.contains(r#""bttl_present":false"#), "{npu_s}");
+
+        // Non-PON verdict never blames PON when WAN is down
+        assert_eq!(
+            compute_internet_verdict_with_pon(true, false, false, false, false, false),
+            (false, "wan_down")
+        );
+        assert_eq!(
+            compute_internet_verdict_with_pon(true, true, false, false, false, false),
+            (true, "ok")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

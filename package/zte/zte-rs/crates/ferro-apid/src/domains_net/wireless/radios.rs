@@ -383,7 +383,7 @@ pub(crate) fn resolve_and_validate_radio_channel(
 
     let ch = t
         .parse::<u32>()
-        .map_err(|_| format!("无效无线信道 '{t}'（MT7993 不支持非法或非数字信道）"))?;
+        .map_err(|_| format!("无效无线信道 '{t}'（当前射频不支持非法或非数字信道）"))?;
 
     if is_2g {
         if !(1..=13).contains(&ch) {
@@ -443,22 +443,84 @@ fn infer_radio_band_from_name<'a>(radio_name: &str, band_opt: Option<&'a str>) -
     }
 }
 
+pub(super) fn effective_mru_supported(board: &BoardCapabilities, sysroot: Option<&Path>) -> bool {
+    if board.wifi_mru_supported {
+        return true;
+    }
+    board.board_id == "unknown" && resolve_in_sysroot(sysroot, "/etc/modules.d/mt7996e").exists()
+}
+
 pub fn handle_wireless_radios_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
+    if !board.has_wifi {
+        let receipt = Receipt5D {
+            config_saved: true,
+            runtime_applied: true,
+            hw_programmed: HwProgrammed::NotApplicable,
+            evidence_verified: EvidenceLevel::Direct,
+            rollback_ready: true,
+            stage: ExecutionStage::Observed,
+            health: HealthStatus::Healthy,
+            evidence: EvidenceLevel::Direct,
+            freshness: Freshness::Fresh,
+            support: crate::receipt::SupportLevel::Unsupported,
+            sampled_mono_ms: monotonic_ms(),
+            ttl_ms: 5000,
+            summary: format!(
+                "wired-only board '{}' has no Wi-Fi hardware (has_wifi=false)",
+                board.board_id
+            ),
+        };
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("has_wifi", false);
+        w.kv_bool("supported", false);
+        w.key_arr("radios");
+        w.end_arr();
+        w.kv_bool("mlo_enabled", false);
+        w.key_arr("mld_groups");
+        w.end_arr();
+        w.kv_u64("enabled_radios", 0);
+        w.kv_u64("ap_enabled_count", 0);
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
     let radios: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-device").collect();
     let ifaces: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-iface").collect();
-    let live_bands = crate::live_hw::fetch_live_wifi_bands(sysroot);
-    let wifi7_json = crate::live_hw::fetch_wifi7_status_json(sysroot);
+    let live_bands = if board.is_realtek_taurus() {
+        Vec::new()
+    } else {
+        crate::live_hw::fetch_live_wifi_bands(sysroot)
+    };
+    let wifi7_json = (board.wifi_mlo_supported && board.supports_mt7996_wifi7())
+        .then(|| crate::live_hw::fetch_wifi7_status_json(sysroot))
+        .flatten();
     if wifi7_json
         .as_deref()
         .is_some_and(|j| j.contains("\"pending\":true"))
     {
         crate::live_hw::invalidate_live_caches_for_pkg("wireless");
     }
-    let mru_json = fetch_mru_status_json(sysroot);
+    let mru_supported = effective_mru_supported(board, sysroot);
+    let mru_json = if mru_supported && board.supports_mt7996_wifi7() {
+        fetch_mru_status_json(sysroot)
+    } else {
+        Some(format!(
+            r#"{{"ok":true,"mru":{{"supported":false,"configured":false,"active":null,"pending":false,"policy":"unsupported","reason":"当前无线芯片 ({} / {}) 不使用 MT7993 前导码打孔接口。"}}}}"#,
+            board.wifi_chipset, board.wifi_driver
+        ))
+    };
+    let taurus_wfo = if board.is_realtek_taurus() {
+        Some(crate::live_hw::taurus::read_taurus_wfo_status(sysroot))
+    } else {
+        None
+    };
     let discovered_aps = discover_wireless_ap_ifnames(sysroot);
 
     let mut any_degraded = false;
@@ -468,6 +530,15 @@ pub fn handle_wireless_radios_get(
     let mut w = JsonWriter::with_capacity(2560);
     w.begin_obj();
     write_board_header(&mut w, board);
+    w.kv_bool("has_wifi", board.has_wifi);
+    w.kv_str("wifi_driver", board.wifi_driver);
+    w.kv_str("wifi_chipset", board.wifi_chipset);
+    w.kv_str("wifi_offload", board.wifi_offload);
+    w.kv_bool("wifi_mru_supported", mru_supported);
+    if let Some(ref wfo) = taurus_wfo {
+        w.key("wfo");
+        crate::live_hw::taurus::write_taurus_wfo_json(&mut w, wfo);
+    }
     w.key_arr("radios");
     for (idx, r) in radios.iter().enumerate() {
         let disabled = r.opt_bool("disabled", false);
@@ -501,7 +572,7 @@ pub fn handle_wireless_radios_get(
             probe_hostapd_candidates(sysroot, &cands, disabled);
         if !disabled && !ap_enabled {
             if let Some(lb) = live_band {
-                if lb.enabled && lb.ap_state == "ENABLED" {
+                if lb.ap_state == "ENABLED" {
                     ap_enabled = true;
                     ready_state = "AP-ENABLED";
                 }
@@ -522,23 +593,39 @@ pub fn handle_wireless_radios_get(
             .unwrap_or_else(|| cfg_channel.to_string());
         let active_width = live_band.filter(|lb| lb.width_mhz > 0).map(|lb| lb.width_mhz);
 
+        let band_str = r.opt("band").unwrap_or("2g");
+        let default_htmode = if board.wifi_mlo_supported {
+            if band_str.eq_ignore_ascii_case("2g") || band_str.contains("2.4") {
+                "EHT20"
+            } else {
+                "EHT80"
+            }
+        } else if band_str.eq_ignore_ascii_case("2g") || band_str.contains("2.4") {
+            "HE20"
+        } else {
+            "HE80"
+        };
         w.begin_obj();
         w.kv_str("name", &r.name);
-        w.kv_str("band", r.opt("band").unwrap_or("2g"));
+        w.kv_str("band", band_str);
         w.kv_str("channel", cfg_channel);
         w.kv_str("active_channel", &active_channel);
         match active_width {
             Some(wm) => w.kv_u64("active_width_mhz", wm),
             None => w.kv_null("active_width_mhz"),
         }
-        w.kv_str("htmode", r.opt("htmode").unwrap_or("EHT80"));
+        w.kv_str("htmode", r.opt("htmode").unwrap_or(default_htmode));
         w.kv_str("country", r.opt("country").unwrap_or("CN"));
         w.kv_str("txpower", r.opt("txpower").unwrap_or("auto"));
         w.kv_bool("disabled", disabled);
         w.kv_str("primary_ifname", &ifname);
         w.kv_bool("ap_enabled", ap_enabled);
         w.kv_str("ready_state", ready_state);
-        w.kv_bool("mlo_capable", r.opt("htmode").map(|m| m.starts_with("EHT")).unwrap_or(true));
+        w.kv_bool(
+            "mlo_capable",
+            board.wifi_mlo_supported
+                && r.opt("htmode").map(|m| m.starts_with("EHT")).unwrap_or(true),
+        );
         if let Some(lb) = live_band {
             w.kv_u64("woe_hw_free", lb.hw_free);
             w.kv_u64("woe_batches", lb.batches);
@@ -632,9 +719,18 @@ pub(super) struct ParsedRadioPatch {
 }
 
 /// Extract & strictly validate single or dual-radio payloads (including `save_mlo_unified` / `radios: {...}` / `radios: [...]`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn parse_and_validate_radio_patches(
     body: &str,
     existing_uci: Option<&[UciSection]>,
+) -> Result<Vec<ParsedRadioPatch>, (u16, &'static str, String)> {
+    parse_and_validate_radio_patches_for_board(body, existing_uci, true)
+}
+
+pub(super) fn parse_and_validate_radio_patches_for_board(
+    body: &str,
+    existing_uci: Option<&[UciSection]>,
+    mlo_supported: bool,
 ) -> Result<Vec<ParsedRadioPatch>, (u16, &'static str, String)> {
     let global_country = extract_json_string(body, "country")
         .map(|s| s.trim().to_ascii_uppercase())
@@ -707,11 +803,25 @@ pub(super) fn parse_and_validate_radio_patches(
                     format!("invalid htmode '{ht}' for {rname}"),
                 ));
             }
+            if !mlo_supported && ht.to_ascii_uppercase().starts_with("EHT") {
+                return Err((
+                    400,
+                    "VALIDATION_ERROR",
+                    format!("当前硬件（Wi-Fi 6）不支持 EHT 模式 '{ht}'，请改用 HE/VHT/HT 频宽"),
+                ));
+            }
         }
+        let default_ht = if mlo_supported {
+            if band_str.contains('2') { "EHT20" } else { "EHT80" }
+        } else if band_str.contains('2') {
+            "HE20"
+        } else {
+            "HE80"
+        };
         let eff_htmode = htmode_opt
             .as_deref()
             .or_else(|| uci_sec.and_then(|s| s.opt("htmode")))
-            .unwrap_or(if band_str.contains('2') { "EHT20" } else { "EHT80" });
+            .unwrap_or(default_ht);
         let country_opt = extract_json_string(obj, "country")
             .map(|s| s.trim().to_ascii_uppercase())
             .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()))
@@ -891,10 +1001,22 @@ pub(super) fn validate_mlo_unified_constraints(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn apply_wireless_radios_tx(
     body: &str,
     sysroot: Option<&Path>,
     live: bool,
+    mlo_supported: bool,
+) -> Result<(bool, Option<TxCommitResult>), (u16, &'static str, String)> {
+    apply_wireless_radios_tx_with_mru(body, sysroot, live, mlo_supported, mlo_supported)
+}
+
+pub(super) fn apply_wireless_radios_tx_with_mru(
+    body: &str,
+    sysroot: Option<&Path>,
+    live: bool,
+    mlo_supported: bool,
+    mru_supported: bool,
 ) -> Result<(bool, Option<TxCommitResult>), (u16, &'static str, String)> {
     let lock_path = resolve_in_sysroot(sysroot, WIFI7_LOCK_PATH);
     let _wifi_lock =
@@ -909,7 +1031,8 @@ pub(super) fn apply_wireless_radios_tx(
 
     let wireless_path = resolve_in_sysroot(sysroot, "/etc/config/wireless");
     let w_uci = parse_uci_file(&wireless_path);
-    let patches = parse_and_validate_radio_patches(body, Some(&w_uci))?;
+    let patches =
+        parse_and_validate_radio_patches_for_board(body, Some(&w_uci), mlo_supported)?;
     check_mlo_radio_patch_conflicts(&w_uci, &patches)?;
     let is_unified = action == "save_mlo_unified"
         || action == "save_all"
@@ -1053,7 +1176,9 @@ pub(super) fn apply_wireless_radios_tx(
         .with_min_confirm_ms(if live { DEFAULT_MIN_CONFIRM_MS } else { 0 });
 
     let mutated_radios: Vec<String> = patches.iter().map(|p| p.name.clone()).collect();
-    let mru_opt = is_unified.then(|| extract_json_bool(body, "mru")).flatten();
+    let mru_opt = (is_unified && mru_supported)
+        .then(|| extract_json_bool(body, "mru"))
+        .flatten();
     let tx_res = commit_timed_tx(
         sysroot,
         &bundle,
@@ -1153,6 +1278,7 @@ config wifi-iface 'default_radio0'
             r#"{"name":"radio0","channel":"11","txpower":"20"}"#,
             Some(&root),
             false,
+            true,
         )
         .expect("sibling legacy auto/NOHT must not block editing radio0");
         let tx = tx_ok.expect("tx commit");
@@ -1163,9 +1289,125 @@ config wifi-iface 'default_radio0'
             r#"{"name":"radio1","txpower":"20"}"#,
             Some(&root),
             false,
+            true,
         )
         .unwrap_err();
         assert_eq!(err.0, 400, "mutated radio with channel=auto must be rejected: {err:?}");
+
+        // On Wi-Fi 6 boards (mlo_supported = false), EHT htmode must be rejected while HE80 succeeds
+        let eht_err = apply_wireless_radios_tx(
+            r#"{"name":"radio1","channel":"36","htmode":"EHT80"}"#,
+            Some(&root),
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(eht_err.0, 400);
+        let (_, tx_he) = apply_wireless_radios_tx(
+            r#"{"name":"radio1","channel":"36","htmode":"HE80"}"#,
+            Some(&root),
+            false,
+            false,
+        )
+        .expect("Wi-Fi 6 HE80 must succeed when mlo_supported=false");
+        let tx_he = tx_he.expect("tx commit");
+        crate::infra::tx::confirm_tx(Some(&root), Some(&tx_he.tx_id), None).unwrap();
+
+        // GET /api/wireless/radios on G7615 (Wi-Fi 6 MT7916) defaults to HE20/HE80 and mlo_capable=false
+        fs::write(
+            root.join("etc/config/wireless"),
+            "config wifi-device 'radio0'\n\toption type 'mac80211'\n\toption band '2g'\n\toption channel '6'\n\n\
+             config wifi-device 'radio1'\n\toption type 'mac80211'\n\toption band '5g'\n\toption channel '36'\n",
+        )
+        .unwrap();
+        let g7615 = BoardCapabilities::g7615_132();
+        let resp = handle_wireless_radios_get(Some(&root), &g7615);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(body.contains("\"htmode\":\"HE20\""), "{body}");
+        assert!(body.contains("\"htmode\":\"HE80\""), "{body}");
+        assert!(body.contains("\"mlo_capable\":false"), "{body}");
+        assert!(!body.contains("\"htmode\":\"EHT80\""), "{body}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn g7715v5_ath12k_radios_work_without_mt7996e_woe_and_reject_mru_mutation() {
+        let root = temp_radio_sysroot("g7715v5-ath12k");
+        let tx_dir = root.join("var/run/ferro-tx");
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::create_dir_all(root.join("var/run/hostapd")).unwrap();
+        fs::create_dir_all(root.join("sys/class/net/phy0.0-ap0")).unwrap();
+        fs::create_dir_all(root.join("sys/class/net/phy0.1-ap0")).unwrap();
+        fs::write(root.join("var/run/hostapd-phy0.0-ap0.state"), "AP-ENABLED\n").unwrap();
+        fs::write(root.join("var/run/hostapd-phy0.1-ap0.state"), "AP-ENABLED\n").unwrap();
+
+        let wireless = "\
+config wifi-device 'radio0'
+\toption type 'mac80211'
+\toption band '2g'
+\toption country 'CN'
+\toption channel '6'
+\toption htmode 'EHT20'
+
+config wifi-device 'radio1'
+\toption type 'mac80211'
+\toption band '5g'
+\toption country 'CN'
+\toption channel '36'
+\toption htmode 'EHT160'
+
+config wifi-iface 'default_radio0'
+\toption device 'radio0'
+\toption mode 'ap'
+\toption ssid 'G7715V5-2G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+
+config wifi-iface 'default_radio1'
+\toption device 'radio1'
+\toption mode 'ap'
+\toption ssid 'G7715V5-5G'
+\toption encryption 'sae-mixed'
+\toption key 'SuperSecretPass1'
+";
+        fs::write(root.join("etc/config/wireless"), wireless).unwrap();
+
+        // Notice NO /etc/modules.d/mt7996e and NO /sys/kernel/debug/ieee80211/phy0/mt76/*
+        let board = BoardCapabilities::g7715v5();
+        let resp = handle_wireless_radios_get(Some(&root), &board);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("\"board_id\":\"g7715v5\""), "{body}");
+        assert!(body.contains("\"wifi_driver\":\"ath12k\""), "{body}");
+        assert!(body.contains("\"wifi_chipset\":\"QCN9224\""), "{body}");
+        assert!(body.contains("\"wifi_mru_supported\":false"), "{body}");
+        assert!(body.contains("\"ap_enabled_count\":2"), "{body}");
+        assert!(body.contains("\"policy\":\"unsupported\""), "{body}");
+        assert!(body.contains("\"health\":\"Healthy\""), "{body}");
+
+        // Attempting set_mru on G7715V5 must return 400 UNSUPPORTED without creating mt7996e file
+        let req = crate::http::HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/wireless/radios".to_string(),
+            path: "/api/wireless/radios".to_string(),
+            query: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: br#"{"action":"set_mru","enabled":true}"#.to_vec(),
+        };
+        let mru_resp = super::super::handle_wireless_state_post_with_sysroot(
+            "radios",
+            &req,
+            Some(&root),
+            &tx_dir,
+            &board,
+            "req-g7715v5-mru",
+        );
+        assert_eq!(mru_resp.status, 400);
+        let mru_body = String::from_utf8_lossy(&mru_resp.body);
+        assert!(mru_body.contains("\"UNSUPPORTED\""), "{mru_body}");
+        assert!(!root.join("etc/modules.d/mt7996e").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

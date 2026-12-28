@@ -291,15 +291,15 @@ fn apply_usteer_rom_defaults(env: &Env) {
 }
 
 /// S12 — `wifi_mru_and_fresh_baseline`:
-/// Patches `mt7996e zte_mru=1`, applies passive usteer ROM defaults if untouched, and
-/// sets fresh-only `ZWRT` open Wi-Fi + `EHT160` + `CN` + 802.11k/v baseline.
-/// If no Wi-Fi PHY is present, skips cleanly without boot-looping!
+/// Patches `mt7996e zte_mru=1` (ONLY on MT7996/MT7993 boards), applies passive usteer ROM
+/// defaults if untouched, and sets fresh-only `ZWRT` open Wi-Fi + `EHT160` + `CN` + 802.11k/v
+/// baseline. If no Wi-Fi PHY is present, skips cleanly without boot-looping!
 pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Result<(), String> {
-    if !env.is_g100_board() {
+    if !env.is_ferro_onu_board() || env.is_wired_only_taurus_board() {
         return Ok(());
     }
 
-    if sys_opt(env, "g100s_mt7996e_mru_init").as_deref() != Some("1") {
+    if env.has_mt7996_wifi7() && sys_opt(env, "g100s_mt7996e_mru_init").as_deref() != Some("1") {
         patch_mt7996e_mru(env)?;
     }
 
@@ -345,7 +345,7 @@ pub fn step_s12_wifi_mru_and_fresh_baseline(env: &Env, is_upgrade: bool) -> Resu
         .collect();
 
     for dev in &dev_names {
-        if factory_eht160(env, &w, dev) {
+        if (env.has_mt7996_wifi7() || env.is_g7715v5()) && factory_eht160(env, &w, dev) {
             w.set(dev, "htmode", "EHT160");
         }
         if w.get(dev, "country").map(str::is_empty).unwrap_or(true) {
@@ -532,7 +532,7 @@ fn has_2g_peer_conflicts(
 /// Applies `he_twt_responder=0` on 2.4G/5G radios and single-band 5G AP `uapsd=1`
 /// (peer-safe; never touches `zte_wifi7_mlo`, `tx_burst`, `vht_txop_ps`, `MU_EDCA`, or `dtim_period`).
 pub fn step_s13_wifi_lowlat_radio_and_ap(env: &Env) -> Result<(), String> {
-    if !env.is_g100_board() {
+    if !env.has_mt7996_wifi7() {
         return Ok(());
     }
     if sys_opt(env, "g100s_wifi_lowlat_v213").as_deref() == Some("1") {
@@ -651,7 +651,7 @@ pub fn step_s14_wifi_uapsd_v507_once(
     is_upgrade: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    if !env.is_g100_board() {
+    if !env.has_mt7996_wifi7() {
         return Ok(());
     }
     if !is_upgrade || sys_opt(env, "g100s_wifi_uapsd_v507").as_deref() == Some("1") {
@@ -935,7 +935,7 @@ fn sync_cleaned_mlo_backup_snapshot(env: &Env, live_w: &UciPackage, live_bytes: 
 /// - Synchronizes `/etc/config/.zte-wifi7-original` backup snapshot if present so toggling
 ///   MLO OFF after firmware upgrade never resurrects stale negative parameters.
 pub fn step_wifi_clean_v602(env: &Env) -> Result<bool, String> {
-    if !env.is_g100_board() {
+    if !env.has_mt7996_wifi7() {
         return Ok(false);
     }
     if sys_opt(env, "g100s_wifi_clean_v602").as_deref() == Some("1") {

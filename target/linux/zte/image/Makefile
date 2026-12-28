@@ -51,13 +51,31 @@ define Build/zte-onu-kernel-slot
 endef
 
 # ZTE ZX279132 U-Boot (2016.01-rc3) unconditionally reads 64-bit (2-cell)
-# load/entry properties via fdt64_to_cpu() regardless of #address-cells.
+# load/entry properties via fdt64_to_cpu() regardless of #address-cells;
+# modern U-Boot (Syzygy 2025.01) honors #address-cells = <2> natively.
 define Build/fit-64bit
 	$(call Build/fit-its,$(1))
 	$(SED) 's/#address-cells = <1>;/#address-cells = <2>;/' \
 	       -e 's/load = <\([^>]*\)>;/load = <0x0 \1>;/' \
 	       -e 's/entry = <\([^>]*\)>;/entry = <0x0 \1>;/' $@.its
 	$(call Build/fit-image,$(1))
+endef
+
+# Build a sysupgrade tar whose `root` entry is a single-volume UBI image
+# (`UBI#` magic 0x55424923, vol_id=0 dynamic `rootfs` ONLY, zero `rootfs_data`
+# volume on ubi0) for dual-UBI layouts (`rootfs` + dedicated `rootfs_data` MTD)
+# such as Syzygy prod-single-104 on ZX279132 ONUs. Directly flashable in both
+# Syzygy Web Recovery (`/flash-combo`) and OpenWrt `sysupgrade`.
+define Build/ubinize-rootfs-tar
+	sh $(TOPDIR)/scripts/ubinize-image.sh \
+		--part rootfs="$(IMAGE_ROOTFS)" \
+		"$@.rootfs.ubi" \
+		-p $(BLOCKSIZE:%k=%KiB) -m $(PAGESIZE) \
+		$(if $(SUBPAGESIZE),-s $(SUBPAGESIZE)) \
+		$(if $(VID_HDR_OFFSET),-O $(VID_HDR_OFFSET)) \
+		$(UBINIZE_OPTS)
+	$(call Build/sysupgrade-tar,rootfs=$@.rootfs.ubi)
+	rm -f "$@.rootfs.ubi"
 endef
 
 define Device/Default
@@ -69,6 +87,9 @@ define Device/Default
   KERNEL_SUFFIX := .itb
   KERNEL_INITRAMFS_SUFFIX := .itb
   DEVICE_DTS_DIR := $(DTS_DIR)/zte
+  # ZX279132 boards share the zx279133 subtarget kernel/feeds, while emitting
+  # firmware filenames prefixed with zx279132 instead of zx279133.
+  DEVICE_IMG_PREFIX = $$(if $$(filter zx279132-%,$$(firstword $$(DEVICE_DTS))),$(patsubst %-$(SUBTARGET),%-zx279132,$(IMG_PREFIX)),$(IMG_PREFIX))-$(1)
   IMAGES :=
 endef
 

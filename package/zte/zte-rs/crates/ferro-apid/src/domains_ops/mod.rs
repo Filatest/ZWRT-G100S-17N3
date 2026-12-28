@@ -12,6 +12,7 @@
 //! - CPU OPP max frequency strictly pinned to `1200 MHz` (silicon hard ceiling)
 //! - Managed core services protected against accidental stop/disable; factory-reset respects Heyang read-only NAND guard
 
+mod doctor;
 mod lab;
 pub(crate) mod npu;
 mod security;
@@ -19,6 +20,7 @@ mod services;
 pub(crate) mod shared;
 mod system;
 
+pub use doctor::{handle_ops_doctor_fix, handle_ops_doctor_get, handle_ops_doctor_post};
 pub use lab::{
     handle_flight_events, handle_lab_ab_get, handle_lab_ab_post, handle_lab_experiment_abort,
     handle_lab_hwdiag,

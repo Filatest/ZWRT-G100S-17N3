@@ -27,8 +27,7 @@ use zte_npu_ctl::wan_ports::{
     WanLineIdentity,
 };
 use zte_ota::board::{
-    detect_device, is_transit_image_filename, validate_compat_invariant, FIT_HARD_LIMIT_BYTES,
-    KERNEL_PARTITION_BYTES,
+    detect_device, is_disallowed_ota_image_for_topology, validate_compat_invariant, FlashTopology,
 };
 use zte_ota::state::{CheckCache, OtaState};
 use zte_ota::transaction::{BOOT_CONFIRM_FAILURE_MARKER, HANDOFF, RECEIPT as OTA_RECEIPT};
@@ -60,7 +59,9 @@ use crate::sse::SseBus;
 pub fn init_hw_slot_manager(sysroot: Option<&Path>) -> HwRateSlotManager {
     let uci_path = resolve_in_sysroot(sysroot, "/etc/config/sqm-npu");
     let doc = UciDoc::load_path(&uci_path).ok();
-    let hw_resp = if is_live_openwrt_sysroot(sysroot) {
+    let hw_resp = if is_live_openwrt_sysroot(sysroot)
+        && Path::new(zte_sys::uapi_npu::ZTE_NPU_CTL_DEV_PATH).exists()
+    {
         let mut resp = Box::new(zte_sys::uapi_npu::zte_npu_clients_resp::default());
         resp.version = zte_sys::uapi_npu::ZTE_NPU_CTL_VERSION;
         LinuxNpuCtl::new().get_clients(&mut resp).ok().map(|()| resp)
@@ -250,7 +251,9 @@ pub(crate) fn apply_client_limits_json_readback(mgr: &mut HwRateSlotManager, jso
 }
 
 fn refresh_hw_readback_live(slots: &Mutex<HwRateSlotManager>) {
-    if !is_live_openwrt_sysroot(None) {
+    if !is_live_openwrt_sysroot(None)
+        || !Path::new(zte_sys::uapi_npu::ZTE_NPU_CTL_DEV_PATH).exists()
+    {
         return;
     }
     let mut resp = Box::new(zte_sys::uapi_npu::zte_npu_clients_resp::default());
@@ -1498,6 +1501,43 @@ pub fn handle_wan_flush(
         .or_else(|| extract_json_string(body_str, "wan"))
         .unwrap_or_else(|| "wan".to_string());
 
+    // Invoke real Patch 749 `/dev/zx279133-ctl` ioctl ONLY on ZTE ZX279133/ZX279132 hardware;
+    // on non-ZTE platforms (MediaTek Filogic / Realtek Taurus / x86_64 / Rockchip) return cleanly.
+    if !board.is_zx279133() {
+        let now_ms = monotonic_ms();
+        let receipt = Receipt5D {
+            config_saved: true,
+            runtime_applied: true,
+            hw_programmed: HwProgrammed::NotApplicable,
+            evidence_verified: EvidenceLevel::Direct,
+            rollback_ready: true,
+            stage: ExecutionStage::Observed,
+            health: HealthStatus::Healthy,
+            evidence: EvidenceLevel::Direct,
+            freshness: Freshness::Fresh,
+            support: board.board_maturity,
+            sampled_mono_ms: now_ms,
+            ttl_ms: 2000,
+            summary: format!(
+                "ZX279133 Patch 749 NPU flush not applicable on {} ({})",
+                board.board_id, board.npu_backend
+            ),
+        };
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        w.kv_bool("ok", true);
+        w.kv_str("board_id", &board.board_id);
+        w.kv_str("compatible", &board.compatible);
+        w.kv_str("logical_wan", &logical_wan);
+        w.kv_str("convergence", "not_applicable");
+        w.kv_u64("matched", 0);
+        w.kv_u64("flushed", 0);
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
     // Support both canonical OpenAPI `{ifindex, vlan_id, pppoe_sid}` AND `{logical_wan, pppoe_sid}`
     let (ifindex, vlan_id, pppoe_sid) = if let Some(explicit_ifidx) =
         extract_json_u64(body_str, "ifindex")
@@ -1586,8 +1626,43 @@ pub fn handle_wan_flush(
         observed_wanid_mask: 0,
     };
 
-    // Invoke real Patch 749 `/dev/zx279133-ctl` ioctl when running on target hardware;
-    // on non-ZX279133 host / unit test environments, honestly surface Unsupported/Unknown.
+    // Invoke real Patch 749 `/dev/zx279133-ctl` ioctl ONLY on ZX279133 hardware;
+    // on non-ZTE platforms (e.g. Banana Pi BPI-R4 `mtk_wed`) skip cleanly with zero errors.
+    if !board.is_zx279133() {
+        let now_ms = monotonic_ms();
+        let receipt = Receipt5D {
+            config_saved: true,
+            runtime_applied: true,
+            hw_programmed: HwProgrammed::NotApplicable,
+            evidence_verified: EvidenceLevel::Direct,
+            rollback_ready: true,
+            stage: ExecutionStage::Observed,
+            health: HealthStatus::Healthy,
+            evidence: EvidenceLevel::Direct,
+            freshness: Freshness::Fresh,
+            support: board.board_maturity,
+            sampled_mono_ms: now_ms,
+            ttl_ms: 2000,
+            summary: format!(
+                "ZX279133 Patch 749 NPU flush not applicable on {} ({})",
+                board.board_id, board.npu_backend
+            ),
+        };
+        let mut w = JsonWriter::with_capacity(512);
+        w.begin_obj();
+        w.kv_bool("ok", true);
+        w.kv_str("board_id", &board.board_id);
+        w.kv_str("compatible", &board.compatible);
+        w.kv_str("logical_wan", &logical_wan);
+        w.kv_str("convergence", "not_applicable");
+        w.kv_u64("matched", 0);
+        w.kv_u64("flushed", 0);
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
+
     let ctl = LinuxNpuCtl::new();
     let now_ms = monotonic_ms();
     let outcome = match flush_wan_binding(&mut identity, &ctl, true) {
@@ -4093,8 +4168,16 @@ fn handle_ota_status_with_check_error(
     w.kv_bool("sysupgrade_tested", state.sysupgrade_tested);
     w.kv_opt_str("state_error", state.error.as_deref());
     w.kv_opt_str("state_message", state.message.as_deref());
-    w.kv_u64("kernel_partition_bytes", KERNEL_PARTITION_BYTES);
-    w.kv_u64("fit_hard_limit_bytes", FIT_HARD_LIMIT_BYTES);
+    let (kpart_bytes, fit_limit_bytes) = if dev.flash_topology != FlashTopology::Unsupported {
+        (
+            dev.flash_topology.kernel_partition_bytes(),
+            dev.flash_topology.fit_hard_limit_bytes(),
+        )
+    } else {
+        (board.kernel_partition_bytes, board.fit_hard_limit_bytes)
+    };
+    w.kv_u64("kernel_partition_bytes", kpart_bytes);
+    w.kv_u64("fit_hard_limit_bytes", fit_limit_bytes);
     w.kv_u64("mem_total_bytes", dev.mem_total_bytes);
     w.kv_u64("mem_available_bytes", dev.mem_available_bytes);
     w.kv_bool("heyang_read_only_guard", board.nand_read_only_guard);
@@ -4229,11 +4312,17 @@ pub fn handle_ota_apply_guard(
     let target_compat = extract_json_string(body_str, "compat_version")
         .unwrap_or_else(|| board.compat_version.clone());
 
-    if is_transit_image_filename(&filename) {
+    let dev = detect_device(sysroot);
+    let effective_topology = if dev.flash_topology == FlashTopology::Unsupported {
+        board.flash_topology
+    } else {
+        dev.flash_topology
+    };
+    if is_disallowed_ota_image_for_topology(effective_topology, &filename) {
         return HttpResponse::error_json_reason(
             409,
             "INVALID_ARTIFACT_TYPE",
-            "RAM transit .itb image cannot enter routine sysupgrade OTA pipeline",
+            "RAM transit/recovery .itb image cannot enter routine sysupgrade OTA pipeline",
             request_id,
             "transit_itb_forbidden_for_ota",
         );
@@ -4242,7 +4331,6 @@ pub fn handle_ota_apply_guard(
         return resp;
     }
 
-    let dev = detect_device(sysroot);
     match validate_compat_invariant(&dev, &target_board, &target_compat, &filename) {
         Ok(inv) => {
             let mut w = JsonWriter::with_capacity(256);
@@ -5663,6 +5751,94 @@ mod tests {
         }
 
         handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tyfza1_ota_status_and_apply_guard_enforces_fitblk_limits_and_variant_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "fa4_backend_tyfza1_ota_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("proc/device-tree")).unwrap();
+        fs::write(
+            dir.join("proc/device-tree/compatible"),
+            b"tianyi,tyfza1-2p5g\0realtek,rtl9617c\0",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/mtd"),
+            "dev:    size   erasesize  name\n\
+             mtd0: 00200000 00020000 \"boot\"\n\
+             mtd1: 00040000 00020000 \"env\"\n\
+             mtd2: 00040000 00020000 \"env2\"\n\
+             mtd3: 00040000 00020000 \"static_conf\"\n\
+             mtd4: 0f5c0000 00020000 \"ubi_device\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("proc/meminfo"),
+            "MemTotal:        497664 kB\nMemAvailable:    380000 kB\n",
+        )
+        .unwrap();
+
+        let board = BoardCapabilities::detect(Some(&dir));
+        assert_eq!(board.board_id, "tyfza1-2p5g");
+
+        let status_resp = handle_ota_status(Some(&dir), &board);
+        assert_eq!(status_resp.status, 200);
+        let status_body = String::from_utf8_lossy(&status_resp.body);
+        assert!(status_body.contains("\"kernel_partition_bytes\":16777216"), "{status_body}");
+        assert!(status_body.contains("\"fit_hard_limit_bytes\":50331648"), "{status_body}");
+        assert!(status_body.contains("\"heyang_read_only_guard\":false"), "{status_body}");
+
+        let make_req = |body: &str| HttpRequest {
+            method: "POST".to_string(),
+            target: "/api/ota/apply".to_string(),
+            path: "/api/ota/apply".to_string(),
+            query: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            body: body.as_bytes().to_vec(),
+        };
+
+        // 1. Valid TYFZA1 FPGA fitblk sysupgrade.itb -> 202 Accepted
+        let ok_resp = handle_ota_apply_guard(
+            &make_req(r#"{"board":"tianyi,tyfza1-2p5g","compat_version":"1.0","filename":"ferroos-taurus-generic-tianyi_tyfza1_2p5g-squashfs-sysupgrade.itb"}"#),
+            Some(&dir),
+            &board,
+            "req-tyfza1-ok",
+        );
+        assert_eq!(ok_resp.status, 202, "{}", String::from_utf8_lossy(&ok_resp.body));
+        let ok_body = String::from_utf8_lossy(&ok_resp.body);
+        assert!(ok_body.contains("\"flash_topology\":\"fitblk_single_ubi\""), "{ok_body}");
+
+        // 2. Recovery .itb and raw .bin artifacts -> 409 Rejected
+        for bad_file in [
+            "ferroos-taurus-generic-tianyi_tyfza1_2p5g-initramfs-recovery.itb",
+            "tyfza1-factory.bin",
+            "ferroos-g100s-squashfs-sysupgrade.bin",
+        ] {
+            let bad_resp = handle_ota_apply_guard(
+                &make_req(&format!(
+                    r#"{{"board":"tianyi,tyfza1-2p5g","compat_version":"1.0","filename":"{bad_file}"}}"#
+                )),
+                Some(&dir),
+                &board,
+                "req-tyfza1-bad",
+            );
+            assert_eq!(bad_resp.status, 409, "{bad_file} must be rejected");
+        }
+
+        // 3. Cross-variant ASIC image onto FPGA board -> 409 Rejected
+        let cross_resp = handle_ota_apply_guard(
+            &make_req(r#"{"board":"tianyi,tyfza1-2p5g-asic","compat_version":"1.0","filename":"ferroos-taurus-generic-tianyi_tyfza1_2p5g_asic-squashfs-sysupgrade.itb"}"#),
+            Some(&dir),
+            &board,
+            "req-tyfza1-cross",
+        );
+        assert_eq!(cross_resp.status, 409, "FPGA <-> ASIC cross-flash must fail");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

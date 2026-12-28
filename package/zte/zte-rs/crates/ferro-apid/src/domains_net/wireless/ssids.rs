@@ -200,6 +200,26 @@ pub fn handle_wireless_ssids_get(
     sysroot: Option<&Path>,
     board: &BoardCapabilities,
 ) -> HttpResponse {
+    if !board.has_wifi {
+        let mut receipt = build_read_receipt(
+            board,
+            true,
+            HwProgrammed::NotApplicable,
+            "board has no wireless hardware (wired-only)",
+        );
+        receipt.support = crate::receipt::SupportLevel::Unsupported;
+        let mut w = JsonWriter::with_capacity(384);
+        w.begin_obj();
+        write_board_header(&mut w, board);
+        w.kv_bool("has_wifi", false);
+        w.kv_bool("supported", false);
+        w.key_arr("ssids");
+        w.end_arr();
+        w.key("receipt");
+        receipt.write_json(&mut w);
+        w.end_obj();
+        return HttpResponse::json(200, w.into_string());
+    }
     let uci = parse_uci_file(&resolve_in_sysroot(sysroot, "/etc/config/wireless"));
     let radios: Vec<&UciSection> = uci.iter().filter(|s| s.stype == "wifi-device").collect();
     let ifaces: Vec<(usize, &UciSection)> = uci
@@ -207,15 +227,27 @@ pub fn handle_wireless_ssids_get(
         .enumerate()
         .filter(|(_, s)| s.stype == "wifi-iface")
         .collect();
-    let live_bands = crate::live_hw::fetch_live_wifi_bands(sysroot);
-    let wifi7_json = crate::live_hw::fetch_wifi7_status_json(sysroot);
+    let live_bands = if board.is_realtek_taurus() {
+        Vec::new()
+    } else {
+        crate::live_hw::fetch_live_wifi_bands(sysroot)
+    };
+    let wifi7_json = if board.supports_mt7996_wifi7() && board.wifi_mlo_supported {
+        crate::live_hw::fetch_wifi7_status_json(sysroot)
+    } else {
+        None
+    };
     if wifi7_json
         .as_deref()
         .is_some_and(|j| j.contains("\"pending\":true"))
     {
         crate::live_hw::invalidate_live_caches_for_pkg("wireless");
     }
-    let mru_json = fetch_mru_status_json(sysroot);
+    let mru_json = if board.supports_mt7996_wifi7() && board.wifi_mlo_supported {
+        fetch_mru_status_json(sysroot)
+    } else {
+        None
+    };
     let runtime_ssids = discover_hostapd_runtime_ssids(sysroot);
     let receipt = build_read_receipt(
         board,

@@ -144,7 +144,10 @@ pub fn handle_lab_hwdiag(
     let mut w = JsonWriter::with_capacity(2048);
     w.begin_obj();
     write_board_header(&mut w, board);
-    w.kv_u64("cpu_opp_max_mhz", 1200);
+    w.kv_u64("cpu_opp_max_mhz", board.cpu_opp_max_mhz as u64);
+    w.kv_u64("cpu_cores", board.cpu_cores as u64);
+    w.kv_str("npu_backend", board.npu_backend);
+    w.kv_str("crypto_backend", board.crypto_backend);
     w.kv_u64("tcf_pool_mib", board.tcf_pool_mib as u64);
     match snap.zcam_ready {
         Some(v) => w.kv_bool("zcam_ready", v),

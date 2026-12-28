@@ -126,8 +126,24 @@ function extractSys(ov) {
 
   const c0 = cpu.cpu0_pct != null ? clamp(cpu.cpu0_pct) : null;
   const c1 = cpu.cpu1_pct != null ? clamp(cpu.cpu1_pct) : null;
-  const cTot = cpu.total_pct != null ? clamp(cpu.total_pct) : c0 != null && c1 != null ? clamp((c0 + c1) / 2) : null;
   const k0 = +(cpu.cpu0_khz || npu.system?.cpu_cur_khz || 0), k1 = +(cpu.cpu1_khz || 0);
+  const rawPcts = Array.isArray(cpu.per_core_pct) && cpu.per_core_pct.length ? cpu.per_core_pct
+    : Array.isArray(cpu.cores_pct) && cpu.cores_pct.length ? cpu.cores_pct : null;
+  const rawKhz = Array.isArray(cpu.per_core_khz) && cpu.per_core_khz.length ? cpu.per_core_khz : null;
+  const coreCount = Math.max(
+    rawPcts ? rawPcts.length : 0,
+    rawKhz ? rawKhz.length : 0,
+    +(cpu.core_count || cpu.cores || home.device?.cpu_cores || ov?.board_capabilities?.cpu_cores || 0),
+    2,
+  );
+  const cores = Array.from({ length: coreCount }, (_, i) => {
+    const pv = rawPcts ? rawPcts[i] : (i === 0 ? cpu.cpu0_pct : i === 1 ? cpu.cpu1_pct : null);
+    const kv = rawKhz ? +rawKhz[i] : (i === 0 ? k0 : i === 1 ? (k1 || k0) : k0);
+    return { id: i, pct: pv != null ? clamp(pv) : null, mhz: kv > 0 ? Math.round(kv / 1000) : null };
+  });
+  const validCorePcts = cores.map((c) => c.pct).filter((v) => v != null);
+  const cTot = cpu.total_pct != null ? clamp(cpu.total_pct)
+    : validCorePcts.length ? clamp(validCorePcts.reduce((a, b) => a + b, 0) / validCorePcts.length) : null;
   const mTot = pos(mem.total_kb ?? ov?.memory?.total_kb);
   const avail = 'avail_kb' in mem ? mem.avail_kb : ov?.memory?.available_kb;
   const mAv = pos(avail);
@@ -174,8 +190,9 @@ function extractSys(ov) {
 
   return {
     home, npu, npuTop, homeNpu, cpu, mem, off, ferro6, woe, sec, fullconeOn, fullconeState,
-    c0, c1, cTot,
-    mhz0: k0 > 0 ? Math.round(k0 / 1000) : null, mhz1: k1 > 0 ? Math.round(k1 / 1000) : null,
+    c0, c1, cTot, coreCount, cores,
+    mhz0: cores[0]?.mhz ?? (k0 > 0 ? Math.round(k0 / 1000) : null),
+    mhz1: cores[1]?.mhz ?? (k1 > 0 ? Math.round(k1 / 1000) : null),
     sirq: cpu.sirq_pct != null ? Math.round(+cpu.sirq_pct) : null, irq: cpu.irq_pct != null ? Math.round(+cpu.irq_pct) : null,
     gov: String(cpu.governor || npu.system?.cpu_gov || '').toLowerCase(),
     mTot, mAv, mAct, mBuf, mSlab, mReading, mLayout, mFixed, shares, pools,
@@ -312,16 +329,68 @@ function portSpeed(p) {
 
 function buildPorts(ctx, ov, fttr) {
   const home = ov?.home || {}, npu = home.npu || {}, pon = home.pon || {};
+  const caps = ctx?.board?.capabilities || ov?.capabilities || {};
   const raw = Array.isArray(home.ports) && home.ports.length ? home.ports : Array.isArray(ov?.npu_live?.ports) && ov.npu_live.ports.length ? ov.npu_live.ports : [];
   const by = Object.create(null);
   for (const p of raw) if (p?.name) by[String(p.name).toLowerCase()] = p;
 
+  const board = [ov?.board_id, ov?.compatible, ctx.board?.board_id, ctx.board?.compatible]
+    .map(v => String(v || '').trim()).find(v => v && v !== 'unknown');
+  const isG100 = !board || /^(?:zte,)?(?:zxen-)?g100[sp]-17n[36](?:-256m)?$/i.test(board);
+  const hasPon = caps.has_pon !== false;
+  const hasFttr = caps.has_fttr !== false && fttr?.capabilities?.supported !== false && caps.fttr !== false;
+  const io = (r, on) => (on ? { rx_bps: r.rx_bps, tx_bps: r.tx_bps, rx_bytes: r.rx_bytes, tx_bytes: r.tx_bytes } : { rx_bps: 0, tx_bps: 0, rx_bytes: 0, tx_bytes: 0 });
+  const out = [];
+
+  if (!isG100 && (!hasPon || (Array.isArray(caps.ports) && caps.ports.length > 0))) {
+    if (hasPon) {
+      const ponName = String(caps.pon_ifname || caps.pon_netdev || 'pon').toLowerCase();
+      const ponR = by[ponName] || by.pon || by.pon0 || { name: 'pon' };
+      const pi = ponInfo(pon), reg = optical(pon, pi);
+      const ponUp = reg.online || (reg.tone === 'muted' && ponR.up === true), ponCap = pi.hasMode ? pi.cap : ponR.cap;
+      out.push({
+        ...ponR, name: 'pon', kind: 'pon', label: pi.short, up: ponUp, cap: ponCap,
+        sub: ponUp ? [ponCap?.split('/')[0], reg.code || '在线'].filter(Boolean).join('·') : reg.title,
+      });
+    }
+    if (hasFttr) {
+      const olt = fttr?.olt_live || null, mod = olt?.['光模块'] || {}, run = String(olt?.['运行状态'] || '').toLowerCase() === 'running';
+      const on = +(olt?.['在线从光猫数'] ?? 0), tot = +(olt?.['已登记从光猫总数'] ?? 0), up = run && on > 0;
+      out.push({
+        name: 'fttr0', kind: 'fttr', label: 'FTTR', up, running: run, speed: up ? 2500 : 0,
+        fttrOlt: olt, fttrMod: mod, onlineOnus: on, totalOnus: tot,
+        cap: mod['光模块型号'] ? `2.5G 下联 · ${mod['光模块型号']}` : '2.5G 下联光口',
+        sub: up ? `在线 ${on} 台` : run ? '下联待机' : olt ? '已停用' : '下联待机',
+      });
+    }
+    const specList = Array.isArray(caps.ports) && caps.ports.length
+      ? caps.ports.filter((p) => String(p?.kind || '').toLowerCase() !== 'pon')
+      : raw.filter((p) => p?.name && !/^pon\d*$/i.test(String(p.name)));
+    for (const sp of specList) {
+      const nm = String(sp.ifname || sp.id || sp.name || '').toLowerCase();
+      if (!nm) continue;
+      const r = by[nm] || { name: nm };
+      const up = Boolean(r.up);
+      const maxMbps = +(sp.max_speed_mbps || sp.max_mbps || 0);
+      const speed = up ? +(r.speed || maxMbps || 0) : 0;
+      out.push({
+        ...r, name: nm, kind: sp.kind || r.kind || '',
+        label: String(sp.label || nm.toUpperCase()).replace(/\s*\([^)]*\)\s*$/, ''),
+        up, speed, cap: sp.speed_label || r.cap || (maxMbps >= 10000 ? '10G' : maxMbps >= 2500 ? '2.5G' : '1G'),
+        sub: up ? portSpeed({ ...r, up, speed }) : '空闲', ...io(r, up),
+      });
+    }
+    if (caps.has_usb === true) {
+      const mounted = home.usb?.mounted;
+      out.push({ name: 'usb', kind: 'usb', label: 'USB 3.0', up: null, mounted,
+        sub: mounted === true ? '存储已挂载' : mounted === false ? '存储未挂载' : '状态未知' });
+    }
+    return out;
+  }
+
   const hasSfp = npu.sfp_combo !== false;
   const sfpOn = hasSfp && Boolean(npu.sfp_active);
   const sfpIn = hasSfp && Boolean(npu.sfp_present);
-  const hasFttr = fttr?.capabilities?.supported !== false && ctx?.board?.capabilities?.fttr !== false;
-  const io = (r, on) => (on ? { rx_bps: r.rx_bps, tx_bps: r.tx_bps, rx_bytes: r.rx_bytes, tx_bytes: r.tx_bytes } : { rx_bps: 0, tx_bps: 0, rx_bytes: 0, tx_bytes: 0 });
-  const out = [];
 
   const ponR = by.pon || { name: 'pon' }, pi = ponInfo(pon), reg = optical(pon, pi);
   const ponUp = reg.online || (reg.tone === 'muted' && ponR.up === true), ponCap = pi.hasMode ? pi.cap : ponR.cap;
@@ -362,8 +431,6 @@ function buildPorts(ctx, ov, fttr) {
   }
   // Only the external USB 3.0 jack is documented. ctx.board.model may be a
   // shell placeholder; never use it as evidence of physical hardware.
-  const board = [ov?.board_id, ov?.compatible, ctx.board?.board_id, ctx.board?.compatible]
-    .map(v => String(v || '').trim()).find(v => v && v !== 'unknown');
   const hasUsb = board ? /^(?:zte,)?(?:zxen-)?g100s-17n3$/i.test(board)
     : /^(?:ZTE\s+)?(?:ZXEN\s+)?G100S-17N3$/i.test(String(home.device?.model || '').trim());
   if (hasUsb) {
@@ -597,7 +664,7 @@ function openNodeModal(ctx, kind, ov, verdict) {
     body = el('div', 'stack',
       modalHero(renderBrandLogoSvg({ size: 42, variant: 'core', state: 'ok' }), `FerroOS ${fVer} · ${model}`, `${home.device?.kernel || 'Linux 7.3'} · 已运行 ${home.device?.uptime_sec != null ? fmtDuration(home.device.uptime_sec) : '--'}`),
       kvDl([
-        ['双核处理器', `CPU0 ${m.c0 ?? '--'}% · CPU1 ${m.c1 ?? '--'}%${m.mhz0 ? ` (${m.mhz0} MHz)` : ''}`, 1],
+        [m.coreCount === 2 ? '双核处理器' : `${m.coreCount} 核处理器`, `${m.cores.map((c) => `CPU${c.id} ${c.pct ?? '--'}%`).join(' · ')}${m.mhz0 ? ` (${m.mhz0} MHz)` : ''}`, 1],
         ['系统可用 / 系统可见', [m.mReading, m.mLayout, m.mFixed].filter(Boolean).join(' · '), 1],
         ['NPU 硬件转发', m.l2Rejected ? 'L2 桥降级' : m.hasFt ? `转发硬解 ${m.ftPct}% (${m.ftHw}/${m.ftTot}) · ZCAM ${m.zcC && m.zcU != null ? m.zcU + '/' + m.zcC : '--'}` : m.hwF > 0 ? `硬解 ${m.hwR.text} · ZCAM ${m.zcC && m.zcU != null ? m.zcU + '/' + m.zcC : '--'}` : m.l2Active ? `L2 硬件桥 (${m.l2brPonBridges})` : m.hwR.text, 1],
         ['无线 / 加密引擎', `${m.woe.active ? `WOE ${m.woe.stas} STA` : 'WOE 待命'} · ${m.sec.active ? `SEC ${fmtCount(m.sec.hwPackets)} 包` : m.sec.present ? 'SEC 待命' : 'SEC 未启用'}`, 1],
@@ -675,9 +742,10 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
     internet.node, shortLink, line.node, rateLink, coreNode, fork.svg, branchesWrap);
   const body = el('div', 'ov-topo-body', alertH, stageWrap,
     circuits.el);
+  const topoTitle = el('h3', null, '光路拓扑');
   const card = renderCard(
     el('div', 'spread ov-topo-head',
-      el('div', 'row ov-hd-left', el('h3', null, '光路拓扑'), bdg, clientSummary),
+      el('div', 'row ov-hd-left', topoTitle, bdg, clientSummary),
       el('div', 'ov-topo-head-ops', healthStrip)),
     body,
     null,
@@ -686,21 +754,30 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
 
   function update(ov, clients, radarSt = getRadar?.()) {
     circuits.update({ overview: ov });
+    const caps = ctx?.board?.capabilities || ov?.capabilities || {};
+    const hasPon = caps.has_pon !== false;
+    const hasWifi = caps.has_wifi !== false;
+    txt(topoTitle, hasPon ? '光路拓扑' : '网络拓扑');
+    vis(line.node, hasPon);
+    vis(shortLink, hasPon);
+    vis(hpOpt.el, hasPon);
+    vis(brWifi.el, hasWifi);
     const verdict = getVerdict();
     const m = extractSys(ov), home = m.home, pon = home.pon || {}, wan = home.wan || {}, wf = deriveWifiStatus(ov);
     const pi = ponInfo(pon), diag = diagnosePonStage(pon, pi), link = overviewLink(home, verdict);
     const netUp = link.up;
     const fault = tone => tone === 'danger' || tone === 'warn';
-    const onEthernet = link.wired && netUp && !diag.online;
-    const opticalFault = !onEthernet && fault(diag.tone);
-    const alarm = !onEthernet && diag.online && fault(diag.rxHealth.tone);
+    const onEthernet = !hasPon || (link.wired && netUp && !diag.online);
+    const opticalFault = hasPon && !onEthernet && fault(diag.tone);
+    const alarm = hasPon && !onEthernet && diag.online && fault(diag.rxHealth.tone);
     // Registration is independent from WAN service. Never convert unknowns
     // (including O5 with no identified WAN) into a fault or a success.
     const alertInfo = opticalFault ? [diag.tone, '光路 · ' + diag.title, diag.reason]
       : fault(link.tone) ? [link.tone, link.label, link.detail]
       : alarm ? [diag.rxHealth.tone, diag.rxHealth.label, '收光 ' + fmtDbm(pon.rx_dbm)]
-      : wf.degraded ? ['warn', wf.badge, wf.reason] : null;
+      : (hasWifi && wf.degraded) ? ['warn', wf.badge, wf.reason] : null;
     const [topTone, topLabel] = alertInfo || (!netUp ? [link.tone, link.label]
+      : !hasPon ? ['ok', '外网在线']
       : onEthernet ? ['ok', '以太网上联'] : !diag.online ? ['info', '光路待确认']
       : link.bridge ? ['ok', '桥接已启用'] : ['ok', '全链路在线']);
     cls(bdg, 'badge badge-' + topTone); cls(dot, 'status-dot is-' + topTone); txt(lbl, topLabel);
@@ -763,7 +840,7 @@ function createTopologyCtrl(ctx, getOv, getClients, getRadar) {
     txt(line.step, diag.title);
     line.node.title = 'RX ' + fmtDbm(rxVal) + ' · TX ' + fmtDbm(pon.tx_dbm);
     const rates = wanRates(ov);
-    const flowing = netUp && diag.online && !link.wired;
+    const flowing = hasPon ? (netUp && diag.online && !link.wired) : netUp;
     const speed = rate => !flowing || !rate ? 'off' : rate < 1e6 ? 'low' : rate < 50e6 ? 'med' : 'high';
     for (const rail of [shortLink, opticalLink]) {
       rail.dataset.down = speed(rates.down);
@@ -947,7 +1024,7 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
   const fmtCore = (load, freq) => [load == null ? '—' : load + '%', freq && freq + ' MHz'].filter(Boolean).join(' · ');
   function details(key, m) {
     if (key === 'cpu') return [
-      ['CPU 0', fmtCore(m.c0, m.mhz0)], ['CPU 1', fmtCore(m.c1, m.mhz1)],
+      ...m.cores.map((c) => [`CPU ${c.id}`, fmtCore(c.pct, c.mhz)]),
       ['调频策略', GOV_MAP[m.gov]?.[0] || m.gov || '—'],
       ['负载 · 1 / 5 / 15 分钟', [m.cpu.load1 ?? m.npu.system?.load1, m.cpu.load5, m.cpu.load15].map(n => n ?? '—').join(' / ')],
       ['软中断', m.sirq == null ? '—' : m.sirq + '%'], ['硬中断', m.irq == null ? '—' : m.irq + '%'],
@@ -971,11 +1048,105 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
     ];
   }
   const zcam = m => m.zcC && m.zcU != null ? m.zcU + ' / ' + m.zcC : '未采集';
-  const tile = (key, title, colors, route, link) => {
+  const setTxt = (n, v) => { if (n && n.textContent !== v) txt(n, v); };
+  const fmtGhzNum = (mhz) => (mhz % 100 === 0 ? (mhz / 1000).toFixed(1) : (mhz / 1000).toFixed(2).replace(/0$/, ''));
+  const fmtFreq = (mhz) => {
+    if (mhz == null || !(mhz > 0)) return '';
+    return mhz >= 1000 ? fmtGhzNum(mhz) + 'GHz' : mhz + 'MHz';
+  };
+  const fmtFreqRange = (lo, hi) => {
+    if (lo == null || hi == null) return '';
+    if (lo === hi) return fmtFreq(hi);
+    if (hi >= 1000) {
+      const a = fmtGhzNum(lo), b = fmtGhzNum(hi);
+      return a === b ? b + 'GHz' : `${a}–${b}GHz`;
+    }
+    return `${lo}–${hi}MHz`;
+  };
+  const loadTone = (pct) => (pct == null ? '' : pct >= 85 ? 'danger' : pct >= 65 ? 'warn' : '');
+
+  function createCpuCoresStrip() {
+    const box = el('span', 'cpu-cores');
+    box.hidden = true;
+    let slotKey = '';
+    let slots = [];
+
+    const ensureSlots = (layout, count) => {
+      const nextKey = layout + ':' + count;
+      if (slotKey === nextKey) return;
+      slotKey = nextKey;
+      box.dataset.layout = layout;
+      clearEl(box);
+      slots = Array.from({ length: count }, () => {
+        const id = el('span', 'cpu-core-id');
+        const freq = el('span', 'cpu-core-freq');
+        const pct = el('span', 'cpu-core-pct');
+        const item = el('span', 'cpu-core-item', id, freq, pct);
+        box.appendChild(item);
+        return { item, id, freq, pct };
+      });
+    };
+
+    const patchSlot = (s, idText, freqText, pctText, tone = '') => {
+      setTxt(s.id, idText);
+      setTxt(s.freq, freqText);
+      setTxt(s.pct, pctText);
+      const hasFreq = freqText ? '1' : '0';
+      const hasPct = pctText ? '1' : '0';
+      if (s.item.dataset.hasFreq !== hasFreq) s.item.dataset.hasFreq = hasFreq;
+      if (s.item.dataset.hasPct !== hasPct) s.item.dataset.hasPct = hasPct;
+      if ((s.item.dataset.tone || '') !== tone) s.item.dataset.tone = tone;
+    };
+
+    function update(cores) {
+      const list = Array.isArray(cores) ? cores : [];
+      const hasData = list.some((c) => (c.mhz != null && c.mhz > 0) || c.pct != null);
+      if (!hasData) {
+        box.hidden = true;
+        for (const s of slots) patchSlot(s, '', '', '', '');
+        return;
+      }
+      box.hidden = false;
+      const n = list.length;
+      if (n <= 4 || (expanded && n <= 8)) {
+        const layout = n <= 2 ? 'dual' : n <= 4 ? 'quad' : 'octa';
+        ensureSlots(layout, n);
+        for (let i = 0; i < n; i++) {
+          const c = list[i];
+          patchSlot(slots[i], 'C' + c.id, fmtFreq(c.mhz), c.pct != null ? c.pct + '%' : '', loadTone(c.pct));
+        }
+        return;
+      }
+      ensureSlots('summary', 2);
+      const mhzVals = list.map((c) => c.mhz).filter((v) => v != null && v > 0);
+      const minMhz = mhzVals.length ? Math.min(...mhzVals) : null;
+      const maxMhz = mhzVals.length ? Math.max(...mhzVals) : null;
+      const freqSpread = minMhz != null && maxMhz != null && minMhz !== maxMhz;
+      let peak = list[0];
+      for (let i = 1; i < n; i++) {
+        const c = list[i];
+        if (freqSpread) {
+          if ((c.mhz ?? -1) > (peak.mhz ?? -1) || ((c.mhz ?? -1) === (peak.mhz ?? -1) && (c.pct ?? -1) > (peak.pct ?? -1))) peak = c;
+        } else if ((c.pct ?? -1) > (peak.pct ?? -1)) {
+          peak = c;
+        }
+      }
+      const rangeText = fmtFreqRange(minMhz, maxMhz);
+      const validPcts = list.map((c) => c.pct).filter((v) => v != null);
+      const maxPct = validPcts.length ? Math.max(...validPcts) : null;
+      patchSlot(slots[0], n + '核', rangeText, rangeText ? '' : (maxPct != null ? '峰值 ' + maxPct + '%' : ''), '');
+      patchSlot(slots[1], '峰 C' + peak.id, fmtFreq(peak.mhz), peak.pct != null ? peak.pct + '%' : '', loadTone(peak.pct));
+    }
+
+    return { el: box, update };
+  }
+
+  const cpuCores = createCpuCoresStrip();
+  const tile = (key, title, colors, route, link, extraEl = null) => {
     const ring = createRing(title, colors);
     const note = el('span', 'gauge-note');
     const name = el('b', 'gauge-title', title);
-    const node = btn('gauge-button gauge-' + key, [name, ring.el, note], () => {
+    const node = btn('gauge-button gauge-' + key, [name, ring.el, note, extraEl], () => {
       const rows = details(key, extractSys(getOv()));
       ctx.store.openModal(title + '详情', kvDl(rows), modalFooter(ctx, [route, link, true]));
     }, { 'aria-haspopup': 'dialog' });
@@ -999,7 +1170,7 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
       node.setAttribute('title', details(key, m).map(([k, v]) => k + '：' + v).join('\n'));
     } };
   };
-  const cpu = tile('cpu', 'CPU', ['blue'], 'system/general', '系统设置');
+  const cpu = tile('cpu', 'CPU', ['blue'], 'system/general', '系统设置', cpuCores.el);
   const mem = tile('memory', '可用内存', ['blue', 'mint', 'ice'], 'system/logs', '日志与进程');
   const npu = tile('npu', '硬件转发', ['mint'], 'traffic/qos', '流控与加速');
   const chip = (title, route, iconKey, accentVar) => {
@@ -1025,6 +1196,7 @@ function createSiliconCtrl(ctx, getOv, expanded = false) {
     const temp = thermalMeta(m.therms[0]);
     cpu.update(m, m.cTot, expanded && m.cpu.load1 != null ? '平均负载 ' + m.cpu.load1
       : temp.n == null ? '' : temp.n.toFixed(1) + ' °C');
+    cpuCores.update(m.cores);
     const shares = m.shares;
     installed.hidden = !shares?.layout;
     if (shares?.layout) txt(installed, '物理内存 ' + mb(shares.total) + ' MB');
@@ -1093,8 +1265,8 @@ function createPortsCtrl(ctx, getOv) {
       cls(r.led, `status-dot${p.up ? (isOpt ? ' is-info' : ' is-ok') : p.running ? ' is-info' : ''}`);
       txt(r.nm, p.name === 'pon' ? 'PON' : p.label || String(p.name).toUpperCase());
       txt(r.sp, portSpeed(p));
-      const sg = `${Boolean(p.up)}:${p.speed || 0}:${Boolean(p.running)}:${Boolean(p.present)}`;
-      if (sg !== r.sig) { r.sig = sg; clearEl(r.ic); r.ic.appendChild(renderPortVisualSvg(p.name, Boolean(p.up), p.speed, { running: p.running, present: p.present })); }
+      const sg = `${Boolean(p.up)}:${p.speed || 0}:${Boolean(p.running)}:${Boolean(p.present)}:${p.kind || ''}`;
+      if (sg !== r.sig) { r.sig = sg; clearEl(r.ic); r.ic.appendChild(renderPortVisualSvg(p.name, Boolean(p.up), p.speed, { running: p.running, present: p.present, kind: p.kind })); }
     }
   }
   return { el: card, update };
@@ -1146,7 +1318,7 @@ function createOnlineClientsCtrl(ctx) {
     const totalCount = online.length || pos(ov?.home?.clients?.online);
     setBadge(bdg, totalCount > 0 ? 'info' : 'muted', `${totalCount} 台`);
 
-    const top = online.slice(0, 5);
+    const top = online.slice(0, 8);
     const sig = top.map((c) => `${c.mac || c.ip}|${friendlyClientName(c)}|${c.ip}|${c.signal_dbm ?? ''}|${Math.round(c._bps / 1000)}`).join(';');
     if (sig === lastSig && host.firstChild) return;
     lastSig = sig;
@@ -1232,7 +1404,7 @@ function createAppsCtrl(ctx, getClients) {
   }
 
   function update(ov, clients = getClients?.()) {
-    const list = getLiveApps(ov).slice(0, 5), warm = Boolean(ov?.live_apps_warming);
+    const list = getLiveApps(ov).slice(0, 8), warm = Boolean(ov?.live_apps_warming);
     setBadge(bdg, list.length ? 'ok' : warm ? 'info' : 'muted', list.length ? `实时 ${list.length}` : warm ? '采集中' : '待命');
     if (!list.length) {
       refs.clear();
@@ -1826,9 +1998,11 @@ export async function renderView(ctx, subRoute) {
       setTimeout(() => {
         if (!alive()) return;
         topo.start();
-        ctx.api.get('/api/wireless/fttr').then((r) => {
-          if (alive() && r && typeof r === 'object') { fttr = cachedFttr = r; ports.update(curOv, fttr); }
-        }).catch(() => {});
+        if (ctx?.board?.capabilities?.has_fttr !== false && curOv?.capabilities?.has_fttr !== false) {
+          ctx.api.get('/api/wireless/fttr').then((r) => {
+            if (alive() && r && typeof r === 'object') { fttr = cachedFttr = r; ports.update(curOv, fttr); }
+          }).catch(() => {});
+        }
       }, 350),
       setTimeout(() => {
         if (!alive() || Array.isArray(ctx.store.getState().clients)) return;

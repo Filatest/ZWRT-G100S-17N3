@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// FerroOS 6.1.1 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
+// FerroOS 6.1.3 Apple macOS 27 / iOS 27 Liquid Glass Shell (Zero Jargon, Safe Logout Dialog, Real-Time SSE)
 
 import { overviewLink, optical } from '../views/overview/link.js';
 import { h, clearEl as clear, ponInfo, renderAlert, fmtDuration, fmtBitRate, fmtTimestamp, renderForgeField, isUserBusyIn, preserveUiState } from '../lib/ui-kit.js';
 import { normalizeTxPayload, isTxPending, isTxFailed, formatTxDomains } from '../lib/api.js';
 import {
-  NAV_DOMAINS,
-  SIDEBAR_SUBMENUS,
+  defaultRouteForDomain,
+  filterDomainsForCaps,
+  filterSubmenusForCaps,
   findDomain,
   getSearchableRoutes,
   renderDomainRoute,
@@ -781,12 +782,14 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
       { id: 'sys', label: '系统与诊断' },
     ];
 
+    const caps = st.capabilities || st.overview?.capabilities || null;
     const nav = h('nav', { class: 'sb-nav' });
+    const visibleDomains = filterDomainsForCaps(caps);
     for (const grp of groups) {
       if (grp.label) nav.appendChild(h('div', { class: 'sb-group sb-group-label' }, grp.label));
-      for (const dom of NAV_DOMAINS.filter((d) => d.group === grp.id)) {
+      for (const dom of visibleDomains.filter((d) => d.group === grp.id)) {
         const isActive = dom.key === activeDomain;
-        const subItems = SIDEBAR_SUBMENUS[dom.key] || [];
+        const subItems = filterSubmenusForCaps(dom.key, caps);
         const isOpen = subItems.length > 0 && expandedDomains.has(dom.key);
         let badge = null;
         if (dom.key === 'clients') {
@@ -813,7 +816,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
               expandedDomains = new Set([dom.key]);
               lastRouteDomain = dom.key;
               if (!subItems.length) store.setMobileNav(false);
-              store.navigate(dom.key === 'overview' ? 'overview' : `${dom.key}/${dom.defaultSub}`);
+              store.navigate(defaultRouteForDomain(dom, caps));
             },
           },
           renderNavIconSvg(dom.icon),
@@ -906,7 +909,8 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (!subnavHost) return;
     clear(subnavHost);
     const activeDomain = st.route.domain || 'overview';
-    const subItems = SIDEBAR_SUBMENUS[activeDomain] || [];
+    const caps = st.capabilities || st.overview?.capabilities || null;
+    const subItems = filterSubmenusForCaps(activeDomain, caps);
     if (subItems.length <= 1) {
       subnavHost.hidden = true;
       subnavHost.setAttribute('hidden', '');
@@ -941,11 +945,15 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     clear(dockHost);
     dockClientCountEl = null;
     const activeDomain = st.route.domain || 'overview';
+    const caps = st.capabilities || st.overview?.capabilities || null;
     const clientTotal = st.overview?.home?.clients?.total;
+    const hasWireless = !(caps?.has_wifi === false && caps?.has_fttr === false);
     const coreTabs = [
       { key: 'overview', route: 'overview', icon: 'grid', label: '总览' },
       { key: 'clients', route: 'clients/list', icon: 'clients', label: '终端' },
-      { key: 'wireless', route: 'wireless/radios', icon: 'wifi', label: '无线' },
+      hasWireless
+        ? { key: 'wireless', route: 'wireless/radios', icon: 'wifi', label: '无线' }
+        : { key: 'wan', route: 'wan/interfaces', icon: 'globe', label: '接口' },
       { key: 'lab', route: 'lab/blackbox', icon: 'blackbox', label: '黑盒子' },
     ];
     const coreKeys = new Set(coreTabs.map((t) => t.key));
@@ -1001,12 +1009,13 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     const activeDomain = st.route.domain || 'overview';
     const activeSub = resolveSidebarSubItem(activeDomain, st.route.subRoute);
     const activeSubRoute = activeSub ? activeSub.route : '';
-    const subItems = SIDEBAR_SUBMENUS[activeDomain] || [];
+    const caps = st.capabilities || st.overview?.capabilities || null;
+    const subItems = filterSubmenusForCaps(activeDomain, caps);
 
     const domainGrid = h(
       'div',
       { class: 'wb-more-grid' },
-      ...NAV_DOMAINS.map((dom) =>
+      ...filterDomainsForCaps(caps).map((dom) =>
         h(
           'button',
           {
@@ -1014,7 +1023,7 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
             class: `wb-more-tile${dom.key === activeDomain ? ' active' : ''}`,
             onClick: () => {
               store.setMobileNav(false);
-              store.navigate(dom.key === 'overview' ? 'overview' : `${dom.key}/${dom.defaultSub}`);
+              store.navigate(defaultRouteForDomain(dom, caps));
             },
           },
           renderNavIconSvg(dom.icon, 'nav-ic'),
@@ -1751,7 +1760,8 @@ export function mountAppShell({ rootEl, store, api, sse = null, onLoginSuccess, 
     if (!cmdkHost) return;
     clear(cmdkHost);
     if (!store.getState().cmdkOpen) return;
-    const allRoutes = getSearchableRoutes();
+    const stNow = store.getState();
+    const allRoutes = getSearchableRoutes(stNow.capabilities || stNow.overview?.capabilities || null);
     const listEl = h('div', { class: 'cmdk-list' });
     let currentHits = [];
     let selectedIdx = 0;

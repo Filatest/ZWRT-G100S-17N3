@@ -1408,3 +1408,43 @@ fn test_wifi7_audit2_regressions() {
     assert!(!pending_file.exists());
     assert_eq!(fs::read_to_string(&sync_log).unwrap().trim(), "args=");
 }
+
+#[test]
+fn test_g7715v5_ath12k_hwmon_and_wifi_telemetry_without_mt7996e_woe() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let fx = Fixture::new("zte-ath12k-g7715v5-", true);
+
+    // G7715V5 sysfs: zx279133_pvt + dual ath12k_hwmon sensors (NO mt7996_phy*, NO mt7996e, NO mt76/woe_tx)
+    fx.write("sys/class/hwmon/hwmon0/name", "zx279133_pvt\n", false);
+    fx.write("sys/class/hwmon/hwmon0/temp1_input", "51200\n", false);
+    fx.write("sys/class/hwmon/hwmon1/name", "ath12k_hwmon\n", false);
+    fx.write("sys/class/hwmon/hwmon1/temp1_input", "47000\n", false);
+    fx.write("sys/class/hwmon/hwmon2/name", "ath12k_hwmon\n", false);
+    fx.write("sys/class/hwmon/hwmon2/temp1_input", "53000\n", false);
+
+    // QCN9224 WOE debug line (zfp-woe-qca) with NO mt7996e zte_qidx and NO mt76/woe_tx
+    fx.write(
+        "sys/kernel/debug/zx279133_wifi",
+        "mode=zfp-woe-qca woe_enabled=1 stas=3(zcam=3,other=0)\n",
+        false,
+    );
+
+    let (t_cpu, t_w24, t_w5) = zte_sqm_helpers::npu_status::runtime::read_hwmon_temps();
+    assert_eq!(t_cpu.as_deref(), Some("51.2"));
+    assert_eq!(t_w24.as_deref(), Some("47.0"));
+    assert_eq!(t_w5.as_deref(), Some("53.0"));
+
+    let wifi = zte_sqm_helpers::npu_status::runtime::collect_wifi_telemetry();
+    assert_eq!(wifi.mode.as_deref(), Some("zfp-woe-qca"));
+    assert_eq!(wifi.woe_enabled, Some(true));
+    assert_eq!(wifi.stas, Some(3));
+    assert_eq!(wifi.zcam, Some(3));
+    assert!(wifi.peers.is_none(), "no mt76/woe_tx on ath12k should yield None cleanly");
+
+    // Also verify pure software ath12k (no zx279133_wifi at all) never panics
+    fs::remove_file(fx.path("sys/kernel/debug/zx279133_wifi")).unwrap();
+    let wifi_sw = zte_sqm_helpers::npu_status::runtime::collect_wifi_telemetry();
+    assert!(wifi_sw.mode.is_none());
+    assert!(wifi_sw.woe_enabled.is_none());
+    assert!(wifi_sw.peers.is_none());
+}

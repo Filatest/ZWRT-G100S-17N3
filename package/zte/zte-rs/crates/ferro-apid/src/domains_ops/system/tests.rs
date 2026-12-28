@@ -72,6 +72,15 @@ fn system_and_overview_keep_visible_ram_separate_from_dt_carveouts() {
     let general = resp_body(&handle_system_general_get(Some(&root), &BoardCapabilities::g100s_17n3()));
     assert!(general.contains(r#""mem_physical_kib":524288"#));
     assert!(general.contains(r#""mem_hw_reserved_kib":92736"#));
+
+    // Expanded 48 MiB MT7993 WOE DDR carveout at 0x92000000 classifies as woe_ddr.
+    fs::remove_dir_all(pools.join("buffer@93000000")).unwrap();
+    reg(&pools.join("buffer@92000000"), 0x92000000, 48 << 20);
+    fs::write(root.join("proc/meminfo"), "MemTotal: 381948 kB\nMemAvailable: 234480 kB\n").unwrap();
+    let json48 = snapshot();
+    assert!(json48.contains(r#""hw_reserved_kb":109120"#), "{json48}");
+    assert!(json48.contains(r#""hw_pools_kb":{"bmu":19456,"se_hash":16384,"idm":3072,"ipsec":2048,"woe_ddr":49152,"tcf":18432,"secmon":576}"#), "{json48}");
+
     fs::remove_file(pools.join("buffer@95000000/reg")).unwrap();
     assert!(snapshot().contains(r#""hw_reserved_kb":null"#));
     assert!(!snapshot().contains("hw_pools_kb"));
@@ -1477,6 +1486,210 @@ fn ota_reaper_holds_tx_lock_through_handoff_grace_on_exit_0_and_releases_on_erro
         "early failure must release lock immediately without sleeping grace window"
     );
     assert!(FileLock::try_lock(&lock_path).unwrap().is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn x86_64_api_handlers_degrade_cleanly_without_zte_hw_wifi_mtd_or_ubi() {
+    let dir = tmp_dir("x86_64_api_e2e");
+    fs::create_dir_all(dir.join("etc/config")).unwrap();
+    fs::create_dir_all(dir.join("run/zwrt/tx")).unwrap();
+    fs::create_dir_all(dir.join("tmp/sysinfo")).unwrap();
+    fs::create_dir_all(dir.join("proc")).unwrap();
+    fs::create_dir_all(dir.join("sys/devices/virtual/dmi/id")).unwrap();
+    fs::create_dir_all(dir.join("sys/firmware/efi")).unwrap();
+    fs::create_dir_all(dir.join("sys/devices/system/cpu/cpu0/cpufreq")).unwrap();
+    fs::create_dir_all(dir.join("sys/class/hwmon/hwmon0")).unwrap();
+
+    fs::write(dir.join("sys/devices/virtual/dmi/id/sys_vendor"), "Intel Corporation\n").unwrap();
+    fs::write(dir.join("sys/devices/virtual/dmi/id/product_name"), "N100 Mini PC\n").unwrap();
+    fs::write(dir.join("tmp/sysinfo/board_name"), "intel-n100-mini-pc\n").unwrap();
+    fs::write(dir.join("proc/meminfo"), "MemTotal: 8192000 kB\nMemAvailable: 7000000 kB\n").unwrap();
+    fs::write(dir.join("proc/uptime"), "1234.56 4900.00\n").unwrap();
+    fs::write(dir.join("proc/loadavg"), "0.12 0.08 0.05 1/120 42\n").unwrap();
+    fs::write(
+        dir.join("proc/cpuinfo"),
+        "processor\t: 0\nflags\t\t: fpu sse4_2 aes\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"),
+        "3400000\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
+        "2400000\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies"),
+        "800000 2400000 3400000\n",
+    )
+    .unwrap();
+    fs::write(dir.join("sys/class/hwmon/hwmon0/name"), "coretemp\n").unwrap();
+    fs::write(dir.join("sys/class/hwmon/hwmon0/temp1_input"), "43000\n").unwrap();
+    for (nic, speed) in [("eth0", "2500"), ("eth1", "1000")] {
+        let nd = dir.join(format!("sys/class/net/{nic}"));
+        fs::create_dir_all(nd.join("statistics")).unwrap();
+        fs::write(nd.join("type"), "1\n").unwrap();
+        fs::write(nd.join("carrier"), "1\n").unwrap();
+        fs::write(nd.join("operstate"), "up\n").unwrap();
+        fs::write(nd.join("speed"), format!("{speed}\n")).unwrap();
+        fs::write(nd.join("duplex"), "full\n").unwrap();
+        fs::write(nd.join("address"), "00:e0:4c:33:00:01\n").unwrap();
+    }
+    fs::write(
+        dir.join("etc/config/system"),
+        "config system\n\toption hostname 'FerroX86'\n\toption timezone 'CST-8'\n\toption zonename 'Asia/Shanghai'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("etc/config/network"),
+        "config interface 'lan'\n\toption device 'eth1'\n\toption proto 'static'\n\toption ipaddr '192.168.1.1'\n\n\
+         config interface 'wan'\n\toption device 'eth0'\n\toption proto 'dhcp'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("etc/config/firewall"),
+        "config defaults\n\toption flow_offloading '1'\n\toption flow_offloading_hw '0'\n",
+    )
+    .unwrap();
+
+    let board = BoardCapabilities::detect(Some(&dir));
+    assert_eq!(board.board_id, "x86-64-generic");
+
+    // 1. /api/system/general reflects 3400 MHz x86 CPU ceiling & coretemp thermal
+    let gen_resp = handle_system_general_get(Some(&dir), &board);
+    assert_eq!(gen_resp.status, 200);
+    let gen_body = resp_body(&gen_resp);
+    assert!(gen_body.contains(r#""cpu_opp_max_mhz":3400"#), "{gen_body}");
+    assert!(gen_body.contains(r#""safe_max_khz":3400000"#), "{gen_body}");
+    assert!(gen_body.contains(r#""soc_temp_millic":43000"#), "{gen_body}");
+    assert!(gen_body.contains(r#""heyang_nand_read_only_guard":false"#), "{gen_body}");
+
+    // 2. /api/traffic/npu reports aes_ni + software flowtable cleanly with zero ZTE device
+    let npu_resp = crate::domains_ops::npu::get(Some(&dir), &board);
+    assert_eq!(npu_resp.status, 200);
+    let npu_body = resp_body(&npu_resp);
+    assert!(npu_body.contains(r#""aes_ni":true"#), "{npu_body}");
+    assert!(npu_body.contains(r#""crypto_backend":"aes_ni""#), "{npu_body}");
+    assert!(npu_body.contains(r#""bttl_present":false"#), "{npu_body}");
+
+    // 3. /api/system/ota reports block_image_efi topology and healthy boot_confirmed
+    let ota_resp = crate::backend::handle_ota_status(Some(&dir), &board);
+    assert_eq!(ota_resp.status, 200);
+    let ota_body = resp_body(&ota_resp);
+    assert!(ota_body.contains(r#""compatible":"x86,generic""#), "{ota_body}");
+    assert!(ota_body.contains(r#""flash_topology":"block_image_efi""#), "{ota_body}");
+    assert!(ota_body.contains(r#""heyang_read_only_guard":false"#), "{ota_body}");
+
+    // 4. /api/wan/pon, /api/wireless/radios, /api/wan/interfaces all return 200 with zero panic
+    let pon_resp = crate::domains_net::handle_wan_pon_get(Some(&dir), &dir.join("run/zwrt/tx"), &board);
+    assert_eq!(pon_resp.status, 200);
+    let rad_resp = crate::domains_net::handle_wireless_radios_get(Some(&dir), &board);
+    assert_eq!(rad_resp.status, 200);
+    let if_resp = crate::domains_net::handle_wan_interfaces_get(Some(&dir), &board);
+    assert_eq!(if_resp.status, 200);
+    assert!(resp_body(&if_resp).contains("eth0"));
+    assert!(resp_body(&if_resp).contains("eth1"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn taurus_fitblk_ota_upload_allows_sysupgrade_itb_and_enforces_48m_and_recovery_guards() {
+    let dir = tmp_dir("taurus_ota_fitblk");
+    let taurus = BoardCapabilities::realtek_taurus_profile(
+        "tyfza1-2p5g",
+        "tianyi,tyfza1-2p5g",
+        "Tianyi TYFZA1-2.5G",
+        true,
+        false,
+    );
+    let zte = BoardCapabilities::g100s_17n3();
+    let payload = b"REALTEK-TAURUS-FITBLK-ITB-PAYLOAD";
+    let ok_test = |_p: &Path| (true, "fitblk sysupgrade --test ok".to_string());
+
+    let mk_upload = |query: &str, body: Vec<u8>| HttpRequest {
+        method: "POST".to_string(),
+        target: format!("/api/system/ota/upload?{query}"),
+        path: "/api/system/ota/upload".to_string(),
+        query: query.to_string(),
+        headers: BTreeMap::new(),
+        body,
+    };
+
+    // 1. Taurus accepts `*-squashfs-sysupgrade.itb` under 48 MiB
+    let r_ok = ota_upload_impl(
+        &mk_upload(
+            &format!(
+                "offset=0&total={}&filename=ferroos-taurus-tianyi_tyfza1-2p5g-squashfs-sysupgrade.itb&final=1",
+                payload.len()
+            ),
+            payload.to_vec(),
+        ),
+        &taurus,
+        "req-taurus-ok",
+        &dir,
+        Some(256 * 1024 * 1024),
+        ok_test,
+    );
+    assert_eq!(r_ok.status, 200, "{}", resp_body(&r_ok));
+    assert!(resp_body(&r_ok).contains(r#""sysupgrade_test_ok":true"#));
+
+    // 2. Taurus rejects `>= 48 MiB` `.itb` (U-Boot 0x05000000->0x08000000 staging ceiling)
+    let cap_48m = 48u64 * 1024 * 1024;
+    let r_big = ota_upload_impl(
+        &mk_upload(
+            &format!("offset=0&total={cap_48m}&filename=ferroos-taurus-squashfs-sysupgrade.itb&final=0"),
+            payload.to_vec(),
+        ),
+        &taurus,
+        "req-taurus-48m",
+        &dir,
+        Some(512 * 1024 * 1024),
+        ok_test,
+    );
+    assert_eq!(r_big.status, 413, "{}", resp_body(&r_big));
+
+    // 3. Taurus rejects `*-initramfs-recovery.itb` and non-sysupgrade `.itb`
+    for bad_name in [
+        "ferroos-taurus-initramfs-recovery.itb",
+        "openwrt-taurus-transit.itb",
+        "kernel-only.itb",
+    ] {
+        let r_bad = ota_upload_impl(
+            &mk_upload(
+                &format!("offset=0&total={}&filename={bad_name}&final=1", payload.len()),
+                payload.to_vec(),
+            ),
+            &taurus,
+            "req-taurus-bad",
+            &dir,
+            Some(256 * 1024 * 1024),
+            ok_test,
+        );
+        assert_eq!(r_bad.status, 400, "expected 400 for {bad_name}: {}", resp_body(&r_bad));
+    }
+
+    // 4. Regression guard: ZTE G100S-17N3 STILL rejects `*-sysupgrade.itb`!
+    let r_zte = ota_upload_impl(
+        &mk_upload(
+            &format!(
+                "offset=0&total={}&filename=ferroos-taurus-squashfs-sysupgrade.itb&final=1",
+                payload.len()
+            ),
+            payload.to_vec(),
+        ),
+        &zte,
+        "req-zte-itb",
+        &dir,
+        Some(256 * 1024 * 1024),
+        ok_test,
+    );
+    assert_eq!(r_zte.status, 400, "{}", resp_body(&r_zte));
 
     let _ = fs::remove_dir_all(&dir);
 }

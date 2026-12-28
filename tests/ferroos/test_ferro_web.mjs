@@ -28,7 +28,18 @@ import {
 } from '../../package/zte/ferro-web/src/lib/api.js';
 import { openMihomoUpload, uploadMihomo } from '../../package/zte/ferro-web/src/lib/mihomo-upload.js';
 import { createSseClient } from '../../package/zte/ferro-web/src/lib/sse.js';
-import { NAV_DOMAINS, SIDEBAR_SUBMENUS, getAllCanonicalRoutes, getSearchableRoutes, parseHash } from '../../package/zte/ferro-web/src/lib/router.js';
+import {
+  NAV_DOMAINS,
+  SIDEBAR_SUBMENUS,
+  getAllCanonicalRoutes,
+  getSearchableRoutes,
+  parseHash,
+  isSubVisibleForCaps,
+  filterSubmenusForCaps,
+  filterDomainsForCaps,
+  defaultRouteForDomain,
+} from '../../package/zte/ferro-web/src/lib/router.js';
+import { createNpuPanel } from '../../package/zte/ferro-web/src/views/traffic/npu.js';
 import { renderView as renderOverviewView } from '../../package/zte/ferro-web/src/views/overview/index.js';
 import { renderView as renderClientsView } from '../../package/zte/ferro-web/src/views/clients/index.js';
 import { renderView as renderTrafficView } from '../../package/zte/ferro-web/src/views/traffic/index.js';
@@ -5020,4 +5031,128 @@ test('FerroOS 6.1.1 Bespoke 16-piece SVG pack: pure SVG DOM & unique ferroos-mar
   } finally {
     dom.restore();
   }
+});
+
+test('FerroOS Multi-Board UI Gating: hides unavailable PON/FTTR/Wi-Fi tabs, renders dynamic ports & NPU labels, preserves G100S 100%', async () => {
+  const dom = installMiniDom();
+  try {
+    // 1. G100S-17N3 (default / full optical + FTTR + Wi-Fi 7): 0 hidden routes!
+    const g100Caps = { board_id: 'g100s-17n3', has_pon: true, has_fttr: true, has_wifi: true, npu_backend: 'zx279133', crypto_backend: 'bttl_sec' };
+    assert.equal(filterDomainsForCaps(g100Caps).length, NAV_DOMAINS.length);
+    assert.equal(filterSubmenusForCaps('wan', g100Caps).length, SIDEBAR_SUBMENUS.wan.length);
+    assert.equal(filterSubmenusForCaps('wireless', g100Caps).length, SIDEBAR_SUBMENUS.wireless.length);
+    assert.equal(defaultRouteForDomain(NAV_DOMAINS.find((d) => d.key === 'wan'), g100Caps), 'wan/pon');
+
+    // 2. BPI-R4 (MT7988A: no PON, no FTTR, has Wi-Fi 7): hides wan/pon & wireless/fttr, keeps wireless domain!
+    const bpiCaps = {
+      board_id: 'bpi-r4', has_pon: false, has_fttr: false, has_wifi: true,
+      npu_backend: 'mtk_wed', crypto_backend: 'armv8_ce', has_usb: true,
+      ports: [
+        { ifname: 'sfp-wan', label: 'SFP+ WAN (10G)', kind: 'sfp', max_speed_mbps: 10000 },
+        { ifname: 'sfp-lan', label: 'SFP+ LAN (10G)', kind: 'sfp', max_speed_mbps: 10000 },
+        { ifname: 'lan1', label: 'LAN1 (1G)', kind: 'rj45', max_speed_mbps: 1000 },
+      ],
+    };
+    assert.equal(isSubVisibleForCaps('wan/pon', bpiCaps), false);
+    assert.equal(isSubVisibleForCaps('wireless/fttr', bpiCaps), false);
+    assert.equal(isSubVisibleForCaps('wireless/radios', bpiCaps), true);
+    assert.equal(defaultRouteForDomain(NAV_DOMAINS.find((d) => d.key === 'wan'), bpiCaps), 'wan/multiwan');
+    assert.ok(!getSearchableRoutes(bpiCaps).some((r) => r.route === 'wan/pon'));
+
+    // 3. Wired-only F7015TV3 / x86_64: hides wireless domain completely!
+    const x86Caps = {
+      board_id: 'x86-64-generic', has_pon: false, has_fttr: false, has_wifi: false,
+      npu_backend: 'software_flowtable', crypto_backend: 'aes_ni',
+      ports: [
+        { ifname: 'eth0', label: 'ETH0 (2.5G)', kind: 'rj45', max_speed_mbps: 2500 },
+        { ifname: 'eth1', label: 'ETH1 (2.5G)', kind: 'rj45', max_speed_mbps: 2500 },
+      ],
+    };
+    assert.ok(!filterDomainsForCaps(x86Caps).some((d) => d.key === 'wireless'));
+    assert.equal(filterSubmenusForCaps('wireless', x86Caps).length, 0);
+
+    // 4. Overview dynamic ports & topology gating on BPI-R4 (no fake PON/FTTR/LAN5)
+    const store = createStore();
+    store.setState({ capabilities: bpiCaps, auth: { authenticated: true } });
+    const ctx = {
+      store,
+      board: { board_id: 'bpi-r4', compatible: 'bananapi,bpi-r4', model: 'Banana Pi BPI-R4', capabilities: bpiCaps },
+      viewState: {},
+      api: {
+        isReplayMode: () => false,
+        get: async () => ({
+          board_id: 'bpi-r4',
+          capabilities: bpiCaps,
+          home: {
+            device: { model: 'Banana Pi BPI-R4', uptime_sec: 1200 },
+            wan: { ifname: 'sfp-wan', up: true, default_route: true, rx_bps: 1000000, tx_bps: 500000 },
+            ports: [
+              { name: 'sfp-wan', up: true, speed: 10000 },
+              { name: 'sfp-lan', up: true, speed: 10000 },
+              { name: 'lan1', up: false, speed: 0 },
+            ],
+            clients: { online: 2, wired: 1, wireless: 1, list: [] },
+          },
+        }),
+      },
+    };
+    const host = await renderOverviewView(ctx, 'overview');
+    const tiles = dom.findAll(host, (n) => String(n.className || '').includes('port-tile'));
+    assert.equal(tiles.length, 3, 'BPI-R4 must render exactly its 3 dynamic physical ports');
+    const txt = dom.collectText(host);
+    assert.ok(txt.includes('网络拓扑'), 'non-PON board must show 网络拓扑 instead of 光路拓扑');
+    assert.ok(txt.includes('SFP+ WAN') && !txt.includes('LAN5'), 'must render SFP+ WAN without fake G100 LAN5');
+
+    // 5. NPU panel adapts labels for mtk_wed / software_flowtable while preserving G100S ZCAM/BTTL SEC
+    const npuBpi = createNpuPanel(ctx, { npu_backend: 'mtk_wed', crypto_backend: 'armv8_ce', mtk_wed: { ppe_bind_entries: 42, wed_enabled: true } }, true);
+    const npuBpiTxt = dom.collectText(npuBpi);
+    assert.ok(npuBpiTxt.includes('MTK PPE / WED') && npuBpiTxt.includes('ARMv8-CE 硬解') && npuBpiTxt.includes('42 条'));
+    const npuX86 = createNpuPanel({ ...ctx, board: { capabilities: x86Caps } }, { npu_backend: 'software_flowtable', crypto_backend: 'aes_ni', flowtable_sw: 18, flowtable_total: 20 }, true);
+    const npuX86Txt = dom.collectText(npuX86);
+    assert.ok(npuX86Txt.includes('Linux 流表卸载') && npuX86Txt.includes('AES-NI 硬解'));
+  } finally {
+    dom.restore();
+  }
+});
+
+test('blackbox: frozen JSON status, directions, nulls, and SSE completion without polling', async () => {
+  const dom = installMiniDom();
+  try {
+    const { captureState, summarizeWindowHealth, telemetryRows, renderView } =
+      await import('../../package/zte/ferro-web/src/views/lab/index.js');
+    const freeze = { freeze_id: 4, active: true, sealed: false, post_trigger_count: 1,
+      post_trigger_target: 60, trigger_seq: 50, pre_trigger_count: 50, final_ready: false };
+    const f = { seq: 50, ts_sec: 100, uptime_ms: 100000, frame_version: 1, detail: {
+      interval_ms: 1000, cpu: [{ core: 0, busy_pct: 5.5, softirq_pct: 1.0 }],
+      interfaces: [{ slot: 1, kind: 'ppp', rx_kbps: 1000, tx_kbps: 20, primary: true },
+        { slot: 2, kind: 'mld', rx_kbps: 20, tx_kbps: 1000 }],
+      mlo_links: [{ link_id: 1, band_index: 1, members: 1, direct_reasons: { ps: 1 } }],
+    } };
+    const final = { ...freeze, active: false, sealed: true, post_trigger_count: 60, final_ready: true };
+    assert.equal(captureState(freeze).final, false);
+    assert.equal(captureState(final).final, true);
+    assert.equal(captureState({ sealed: true, post_trigger_count: 1 }).final, false);
+    assert.equal(summarizeWindowHealth([f]).peakText, '--');
+    assert.match(summarizeWindowHealth([f]).errText, /— RED/);
+    assert.match(summarizeWindowHealth([{ ppu_red_drop_delta: 0 }]).errText, /0 RED/);
+    assert.equal(telemetryRows(f).filter(([, text]) => text === '↓ 1.00 Mbps · ↑ 0.02 Mbps').length, 2);
+    const store = createStore();
+    let calls = 0;
+    const ctx = { store, api: { get: async () => {
+      calls++;
+      return { source: 'freeze', freeze: calls === 1 ? freeze : final, frames: [f] };
+    } } };
+    const view = await renderView(ctx, 'blackbox');
+    assert.match(dom.collectText(view), /下载即时 JSON/);
+    assert.match(dom.collectText(view), /CPU0/);
+    store.setState({ recentEvents: [{ freeze: { ...freeze, post_trigger_count: 5 } }] });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 1);
+    assert.match(dom.collectText(view), /5\/60/);
+    store.setState({ recentEvents: [{ freeze: final }] });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 2);
+    assert.match(dom.collectText(view), /下载完整 JSON/);
+    view._cleanup();
+  } finally { dom.restore(); }
 });

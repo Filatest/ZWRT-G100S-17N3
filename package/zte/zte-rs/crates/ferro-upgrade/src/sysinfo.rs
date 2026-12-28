@@ -181,22 +181,39 @@ pub fn detect_staged_firmware_bytes(sysroot: &Path) -> u64 {
 /// Formula (aligned with `#1208` Sec 3D):
 /// `avail_ubi_bytes = (avail_lebs + rootfs_lebs + data_lebs - needed_rootfs_lebs - 24) * leb`
 /// where `needed_rootfs_lebs` defaults to current `rootfs_lebs` (giving `(avail_lebs + data_lebs - 24) * leb`).
+///
+/// On Syzygy dual-UBI (`ubi0` = `rootfs`, `ubi1` = `rootfs_data`), explicitly prefers the UBI
+/// device hosting `rootfs_data` so `ubi0`'s zero `rootfs_data` volume never masks `ubi1`.
 pub fn read_ubi_data_budget_bytes(sysroot: &Path, reserved_lebs: u64) -> Option<u64> {
     let ubi_root = resolve_sysroot(sysroot, "/sys/class/ubi");
     let entries = fs::read_dir(&ubi_root).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("ubi") || name.contains('_') {
+    let mut fallback: Option<u64> = None;
+    let mut devs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("ubi") && !name.contains('_') {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    devs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, dev_dir) in devs {
+        let Some(leb) = read_u64_file(&dev_dir.join("eraseblock_size")) else {
             continue;
-        }
-        let dev_dir = entry.path();
-        let leb = read_u64_file(&dev_dir.join("eraseblock_size"))?;
-        let avail_lebs = read_u64_file(&dev_dir.join("avail_eraseblocks"))?;
+        };
+        let Some(avail_lebs) = read_u64_file(&dev_dir.join("avail_eraseblocks")) else {
+            continue;
+        };
         if leb == 0 {
             continue;
         }
         let mut rootfs_lebs = 0u64;
         let mut data_lebs = 0u64;
+        let mut has_data_vol = false;
         if let Ok(all_entries) = fs::read_dir(&ubi_root) {
             let prefix = format!("{name}_");
             for vol in all_entries.flatten() {
@@ -211,7 +228,10 @@ pub fn read_ubi_data_budget_bytes(sysroot: &Path, reserved_lebs: u64) -> Option<
                 let ebs = read_u64_file(&vdir.join("reserved_ebs")).unwrap_or(0);
                 match label.trim() {
                     "rootfs" => rootfs_lebs = ebs,
-                    "rootfs_data" => data_lebs = ebs,
+                    "rootfs_data" => {
+                        data_lebs = ebs;
+                        has_data_vol = true;
+                    }
                     _ => {}
                 }
             }
@@ -225,9 +245,15 @@ pub fn read_ubi_data_budget_bytes(sysroot: &Path, reserved_lebs: u64) -> Option<
         let usable_lebs = total_lebs
             .saturating_sub(rootfs_lebs)
             .saturating_sub(reserved_lebs);
-        return Some(usable_lebs.saturating_mul(leb));
+        let budget = usable_lebs.saturating_mul(leb);
+        if has_data_vol {
+            return Some(budget);
+        }
+        if fallback.is_none() {
+            fallback = Some(budget);
+        }
     }
-    None
+    fallback
 }
 
 fn read_u64_file(path: &Path) -> Option<u64> {
@@ -247,7 +273,19 @@ pub fn normalize_board(raw: &str) -> String {
         "zte_g100p-17n6" | "zte,zxen-g100p-17n6" | "zte_zxen-g100p-17n6" => {
             "zte,g100p-17n6".to_string()
         }
+        "zte,g7715v5"
+        | "zte_g7715v5"
+        | "zte,zxhn-g7715v5"
+        | "zte_zxhn-g7715v5"
+        | "zte,zx279133-g7715v5"
+        | "zte_zx279133-g7715v5" => "zte,g7715v5".to_string(),
         "zte_f7715tv3" => "zte,f7715tv3".to_string(),
+        // Preserve Syzygy brick-prevention guard: never normalize zte,g7615-cmcc or zte,hx5-fm1pro.
+        "zte,g7615" | "zte_g7615" | "zte,g7615-cu" | "zte_g7615-cu" | "zte,g7615-ct"
+        | "zte_g7615-ct" => "zte,g7615".to_string(),
+        "zte,g7615a" | "zte_g7615a" | "zte,zxhn-g7615a" | "zte_zxhn-g7615a" => {
+            "zte,g7615a".to_string()
+        }
         other => other.to_string(),
     }
 }
@@ -336,8 +374,30 @@ pub fn detect_hw_compat_version(sysroot: &Path) -> Option<String> {
     let mtd_text = fs::read_to_string(resolve_sysroot(sysroot, "/proc/mtd")).ok()?;
     let parts = parse_proc_mtd(&mtd_text);
     let k = parts.iter().find(|p| p.name == "kernel")?;
-    let u = parts.iter().find(|p| p.name == "ubi")?;
     let rescue = parts.iter().find(|p| p.name == "rescue");
+
+    if matches!(board.as_str(), "zte,g7615" | "zte,g7615a") {
+        let r = parts.iter().find(|p| p.name == "rootfs")?;
+        let d = parts.iter().find(|p| p.name == "rootfs_data")?;
+        let peb_ok =
+            k.erasesize == 0x20000 && r.erasesize == 0x20000 && d.erasesize == 0x20000;
+        let sizes_ok =
+            k.size == 0x00c0_0000 && r.size == 0x0680_0000 && d.size == 0x07d0_0000;
+        let offsets_ok = match (
+            read_mtd_offset(sysroot, &k.dev),
+            read_mtd_offset(sysroot, &r.dev),
+            read_mtd_offset(sysroot, &d.dev),
+        ) {
+            (Some(ko), Some(ro), Some(do_)) => {
+                ko == 0x00d0_0000 && ro == 0x01a0_0000 && do_ == 0x0820_0000
+            }
+            _ => true,
+        };
+        return (rescue.is_none() && peb_ok && sizes_ok && offsets_ok)
+            .then(|| "1.0".to_string());
+    }
+
+    let u = parts.iter().find(|p| p.name == "ubi")?;
 
     if k.size != 0x0100_0000 {
         return None;
@@ -389,7 +449,7 @@ pub fn detect_hw_compat_version(sysroot: &Path) -> Option<String> {
                 None
             }
         }
-        "zte,g100p-17n3-256m" => {
+        "zte,g100p-17n3-256m" | "zte,g7715v5" => {
             if rescue.is_none() && valid_g100_peb && u.size >= min_256m && u.size % u.erasesize == 0
             {
                 Some("1.0".to_string())
@@ -625,5 +685,64 @@ pub fn files_identical(a: &Path, b: &Path) -> bool {
         if ba[..na] != bb[..na] {
             return false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn syzygy_dual_ubi_budget_and_compat_detection() {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ferro-upgrade-syzygy-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("proc/device-tree")).unwrap();
+        fs::create_dir_all(root.join("sys/class/ubi/ubi0")).unwrap();
+        fs::create_dir_all(root.join("sys/class/ubi/ubi0_0")).unwrap();
+        fs::create_dir_all(root.join("sys/class/ubi/ubi1")).unwrap();
+        fs::create_dir_all(root.join("sys/class/ubi/ubi1_0")).unwrap();
+
+        fs::write(
+            root.join("proc/device-tree/compatible"),
+            b"zte,g7615\0zte,zx279132\0",
+        )
+        .unwrap();
+        fs::write(
+            root.join("proc/mtd"),
+            "dev:    size   erasesize  name\n\
+             mtd4: 00c00000 00020000 \"kernel\"\n\
+             mtd6: 06800000 00020000 \"rootfs\"\n\
+             mtd7: 07d00000 00020000 \"rootfs_data\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_hw_compat_version(&root).as_deref(), Some("1.0"));
+
+        // Dual-UBI layout: ubi0 holds rootfs (0 avail), ubi1 holds rootfs_data (900 LEBs)
+        fs::write(root.join("sys/class/ubi/ubi0/eraseblock_size"), "126976\n").unwrap();
+        fs::write(root.join("sys/class/ubi/ubi0/avail_eraseblocks"), "0\n").unwrap();
+        fs::write(root.join("sys/class/ubi/ubi0_0/name"), "rootfs\n").unwrap();
+        fs::write(root.join("sys/class/ubi/ubi0_0/reserved_ebs"), "400\n").unwrap();
+
+        fs::write(root.join("sys/class/ubi/ubi1/eraseblock_size"), "126976\n").unwrap();
+        fs::write(root.join("sys/class/ubi/ubi1/avail_eraseblocks"), "20\n").unwrap();
+        fs::write(root.join("sys/class/ubi/ubi1_0/name"), "rootfs_data\n").unwrap();
+        fs::write(root.join("sys/class/ubi/ubi1_0/reserved_ebs"), "900\n").unwrap();
+
+        let budget = read_ubi_data_budget_bytes(&root, 24).expect("dual-ubi budget");
+        assert_eq!(budget, (20 + 900 - 24) * 126_976);
+
+        // Syzygy brick-prevention guard: zte,g7615-cmcc never normalizes to zte,g7615
+        assert_ne!(normalize_board("zte,g7615-cmcc"), "zte,g7615");
+        assert_eq!(normalize_board("zte,g7615-cu"), "zte,g7615");
+        assert_eq!(normalize_board("zte,g7615a"), "zte,g7615a");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

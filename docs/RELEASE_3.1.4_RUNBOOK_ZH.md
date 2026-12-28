@@ -57,7 +57,7 @@ limactl shell zwrt-build bash -lc 'cd ~/zwrt-310 && git rev-parse HEAD && git st
 # VM 内
 cd ~/zwrt-310
 [ -e dl ] || ln -s ~/zwrt/dl dl
-APKKEY=/Users/heroicus/.zwrt-keys/apk-private-key.pem
+APKKEY=$ZWRT_KEY_DIR/apk-private-key.pem
 openssl pkey -in "$APKKEY" -pubout -out public-key.pem && chmod 644 public-key.pem
 openssl pkey -pubin -in public-key.pem -outform DER | sha256sum   # 必须 56b9ce03…f12f2c
 ./scripts/feeds install -a
@@ -123,10 +123,10 @@ BUILD_KEY_APK_SEC="$APKKEY" tools/g100s-17n3/stage-dual-release.sh ~/g100-out   
 ## 4. 取回产物、OTA 离线签名、checksums、manifest
 
 ```sh
-DEST=/Users/heroicus/ChatGPT/光猫优化/firmware/FerroOS-G100-v3.1.4-test
+DEST=<release-out>/FerroOS-G100-v3.1.4-test
 mkdir -p "$DEST"
 limactl shell zwrt-build tar -C ~/g100-out -cf - release kmods | tar -C "$DEST" -xf -
-REPO=/Users/heroicus/ChatGPT/光猫优化/ZWRT-310
+REPO=<repo-root>
 PUB=$REPO/package/zte/zte-core/files/usr/share/zte-ota/keys/release-current.pub
 SEC=$HOME/.zwrt-keys/release-current.sec
 PY=/private/tmp/otavenv/bin/python

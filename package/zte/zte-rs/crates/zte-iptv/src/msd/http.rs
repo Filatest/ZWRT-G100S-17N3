@@ -113,11 +113,10 @@ impl RtspProxy {
         s.push_str("\r\n");
         self.tx_buf.extend_from_slice(s.as_bytes());
 
-        let mut ev = epoll_event {
-            events: EPOLLIN | EPOLLOUT,
-            pad: 0,
-            data: ep_make_token(EpKind::ClientRtsp, c_slot as u16, rtsp_gen),
-        };
+        let mut ev = epoll_event::new(
+            EPOLLIN | EPOLLOUT,
+            ep_make_token(EpKind::ClientRtsp, c_slot as u16, rtsp_gen),
+        );
         unsafe {
             libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_MOD, self.fd, &mut ev);
         }
@@ -159,11 +158,10 @@ impl RtspProxy {
             return Err(());
         }
 
-        let mut ev = epoll_event {
-            events: EPOLLIN | EPOLLOUT,
-            pad: 0,
-            data: ep_make_token(EpKind::ClientRtsp, c_slot as u16, gen),
-        };
+        let mut ev = epoll_event::new(
+            EPOLLIN | EPOLLOUT,
+            ep_make_token(EpKind::ClientRtsp, c_slot as u16, gen),
+        );
         if unsafe { libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
             unsafe { libc_ffi::close(fd) };
             return Err(());
@@ -260,11 +258,10 @@ impl HttpClient {
         if self.fd < 0 || self.ep_events == events || self.http_gen == 0 {
             return;
         }
-        let mut ev = epoll_event {
+        let mut ev = epoll_event::new(
             events,
-            pad: 0,
-            data: ep_make_token(EpKind::ClientHttp, self.slot as u16, self.http_gen),
-        };
+            ep_make_token(EpKind::ClientHttp, self.slot as u16, self.http_gen),
+        );
         if unsafe { libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_MOD, self.fd, &mut ev) } == 0 {
             self.ep_events = events;
         }
@@ -505,11 +502,10 @@ impl HttpClient {
             } else {
                 r.tx_sent += n as usize;
                 if r.tx_sent >= r.tx_buf.len() {
-                    let mut ev = epoll_event {
-                        events: EPOLLIN,
-                        pad: 0,
-                        data: ep_make_token(EpKind::ClientRtsp, self.slot as u16, gen),
-                    };
+                    let mut ev = epoll_event::new(
+                        EPOLLIN,
+                        ep_make_token(EpKind::ClientRtsp, self.slot as u16, gen),
+                    );
                     unsafe {
                         libc_ffi::epoll_ctl(ep_fd, EPOLL_CTL_MOD, r.fd, &mut ev);
                     }

@@ -393,7 +393,6 @@ impl HomeWanRateState {
 fn is_excluded_non_wan_dev(name: &str) -> bool {
     name.is_empty()
         || name == "lo"
-        || name == "eth0"
         || name == "br-lan"
         || name.starts_with("br-")
         || name.starts_with("xfrm")
@@ -408,6 +407,36 @@ fn is_excluded_non_wan_dev(name: &str) -> bool {
         || name.starts_with("phy")
         || name.starts_with("ra")
         || name.starts_with("apcli")
+}
+
+/// Dynamically detect whether `dev` (typically `eth0` on ZX279133/DSA routers) is an internal
+/// DSA/companion switch conduit master rather than a standalone physical Ethernet NIC.
+/// Checks `/sys/class/net/*/lower_<dev>`, `/proc/device-tree/.../zte,companion-lan`, and UCI
+/// `zx201_conduit` so x86_64 soft-routers using `eth0` as WAN/LAN are never misclassified.
+fn is_dsa_conduit_netdev(sysroot: Option<&Path>, dev: &str, network_uci: &str) -> bool {
+    if dev != "eth0" {
+        return false;
+    }
+    if network_uci.contains("zx201_conduit") {
+        return true;
+    }
+    let dt_comp = crate::snapshot::resolve_in_sysroot(
+        sysroot,
+        "/proc/device-tree/soc/ethernet@19000000/zte,companion-lan",
+    );
+    if dt_comp.exists() {
+        return true;
+    }
+    let net_root = crate::snapshot::resolve_in_sysroot(sysroot, "/sys/class/net");
+    let lower_tag = format!("lower_{dev}");
+    if let Ok(rd) = fs::read_dir(&net_root) {
+        for ent in rd.flatten() {
+            if ent.path().join(&lower_tag).exists() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn unquote_uci_tok(tok: &str) -> &str {
@@ -485,7 +514,11 @@ fn parse_uci_wan_devices(network_uci: &str) -> Vec<String> {
         } else if key == "device" || key == "ifname" {
             for tok in val.split_ascii_whitespace() {
                 let dev = unquote_uci_tok(tok);
-                if !dev.is_empty() && !dev.starts_with('@') && !is_excluded_non_wan_dev(dev) {
+                if !dev.is_empty()
+                    && !dev.starts_with('@')
+                    && !is_excluded_non_wan_dev(dev)
+                    && !(dev == "eth0" && network_uci.contains("zx201_conduit"))
+                {
                     sec_devs.push(dev.to_string());
                 }
             }
@@ -598,15 +631,20 @@ pub(super) fn is_optical_bridge_active(network_uci: &str, br_wan_bridge_up: bool
 }
 
 /// Identify a real physical / configured non-PON WAN interface (e.g. 2.5G `lan1`, `lan1.100`,
-/// `wan`, `usb0`, `eth1`) while excluding internal DSA conduit `eth0` and non-WAN bridges/tunnels.
-fn is_physical_wan(
+/// `wan`, `usb0`, `eth0`, `eth1`) while excluding DSA conduit masters and non-WAN bridges/tunnels.
+fn is_physical_wan_in(
+    sysroot: Option<&Path>,
     name: &str,
     uci_wan_devs: &[String],
     default_routes: &BTreeMap<String, u32>,
+    network_uci: &str,
 ) -> bool {
     if is_excluded_non_wan_dev(name)
+        || is_dsa_conduit_netdev(sysroot, name, network_uci)
         || name == "pon"
         || name.starts_with("pon.")
+        || name == "pon0"
+        || name.starts_with("pon0.")
         || name == "pppoe-wan"
         || name.starts_with("pppoe-mdial")
         || name.starts_with("mdial")
@@ -616,7 +654,17 @@ fn is_physical_wan(
     uci_wan_devs.iter().any(|d| d == name) || default_routes.contains_key(name)
 }
 
-fn select_home_wan_cand(
+#[cfg(test)]
+fn is_physical_wan(
+    name: &str,
+    uci_wan_devs: &[String],
+    default_routes: &BTreeMap<String, u32>,
+) -> bool {
+    is_physical_wan_in(None, name, uci_wan_devs, default_routes, "")
+}
+
+fn select_home_wan_cand_in(
+    sysroot: Option<&Path>,
     dev_text: &str,
     route_text: &str,
     route6_text: &str,
@@ -645,7 +693,7 @@ fn select_home_wan_cand(
         if name.is_empty() || cands.len() >= 24 {
             continue;
         }
-        let phys_wan = is_physical_wan(name, &uci_wan_devs, &default_routes);
+        let phys_wan = is_physical_wan_in(sysroot, name, &uci_wan_devs, &default_routes, network_uci);
         let (kind, dial_idx) = if name == "pppoe-wan" {
             (1u8, 0u32)
         } else if let Some(d) = name.strip_prefix("pppoe-wan") {
@@ -663,7 +711,13 @@ fn select_home_wan_cand(
                 Ok(idx) => (2u8, idx),
                 Err(_) => continue,
             }
-        } else if phys_wan || name.starts_with("pon.") || name == "pon" || name == "eth0" {
+        } else if phys_wan
+            || name.starts_with("pon.")
+            || name.starts_with("pon0.")
+            || name == "pon"
+            || name == "pon0"
+            || name == "eth0"
+        {
             (0u8, 0u32)
         } else {
             continue;
@@ -684,9 +738,9 @@ fn select_home_wan_cand(
         let legacy_rank = if kind == 0 {
             if phys_wan {
                 if up { 8 } else { 5 }
-            } else if name.starts_with("pon.") {
+            } else if name.starts_with("pon.") || name.starts_with("pon0.") {
                 if up { 7 } else { 2 }
-            } else if name == "pon" {
+            } else if name == "pon" || name == "pon0" {
                 if up { 6 } else { 1 }
             } else if up {
                 4
@@ -718,13 +772,23 @@ fn select_home_wan_cand(
     best
 }
 
+fn select_home_wan_cand(
+    dev_text: &str,
+    route_text: &str,
+    route6_text: &str,
+    network_uci: &str,
+    is_up_fn: impl Fn(&str) -> bool,
+) -> Option<WanCand> {
+    select_home_wan_cand_in(None, dev_text, route_text, route6_text, network_uci, is_up_fn)
+}
+
 pub(super) fn read_home_wan(snap: Option<&zte_pon_shm>, now_ms: u64) -> (String, bool, bool, u64, u64, u64, u64, Option<f64>) {
     let dev_text = fs::read_to_string("/proc/net/dev").unwrap_or_default();
     let rt_text = fs::read_to_string("/proc/net/route").unwrap_or_default();
     let rt6_text = fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
     let network_uci = fs::read_to_string("/etc/config/network").unwrap_or_default();
 
-    let Some(b) = select_home_wan_cand(&dev_text, &rt_text, &rt6_text, &network_uci, |n| netdev_is_up(n, true))
+    let Some(b) = select_home_wan_cand_in(None, &dev_text, &rt_text, &rt6_text, &network_uci, |n| netdev_is_up(n, true))
     else {
         return (String::new(), false, false, 0, 0, 0, 0, read_autorate_rtt());
     };
@@ -1219,7 +1283,10 @@ pub(super) fn invalidate_wan_selection_cache() {
 fn record_wan_ring_sample(g: &mut WanHistoryRing, dev: &str, rx: u64, tx: u64, now_ms: u64, ts: u64) {
     if g.last_dev == dev && g.last_ms > 0 && now_ms > g.last_ms {
         let dt_ms = now_ms - g.last_ms;
-        if dt_ms >= 250 {
+        if rx < g.last_rx || tx < g.last_tx || dt_ms > 5000 {
+            // Lost a sample or the interface restarted: never replay the old rate.
+            g.samples.clear();
+        } else if dt_ms >= 250 {
             // Store bits per second (bytes * 8000 / dt_ms) to match home wan.rx_bps/tx_bps!
             let rx_bps = rx.saturating_sub(g.last_rx).saturating_mul(8000) / dt_ms;
             let tx_bps = tx.saturating_sub(g.last_tx).saturating_mul(8000) / dt_ms;
@@ -1303,9 +1370,19 @@ pub fn sample_wan_throughput_tick(sysroot: Option<&Path>) {
     }
 }
 
+/// Private selection hint for the recorder. Never exported as an interface name.
+pub(crate) fn blackbox_primary_wan() -> Option<String> {
+    let g = wan_ring().lock().ok()?;
+    if g.last_dev.is_empty() || monotonic_ms().saturating_sub(g.last_ms) > 2000 {
+        return None;
+    }
+    Some(g.last_dev.clone())
+}
+
 /// Return the latest 1 Hz WAN throughput sample in kbps (O(1) in-memory read, zero I/O).
 pub fn latest_wan_rate_kbps() -> Option<(u32, u32)> {
     let g = wan_ring().lock().ok()?;
+    if g.last_dev.is_empty() || monotonic_ms().saturating_sub(g.last_ms) > 2000 { return None; }
     let &(_, rx_bps, tx_bps) = g.samples.back()?;
     let rx_kbps = (rx_bps / 1000).min(u32::MAX as u64) as u32;
     let tx_kbps = (tx_bps / 1000).min(u32::MAX as u64) as u32;
@@ -2073,6 +2150,120 @@ usb0: 900 9 0 0 0 0 0 0 900 9 0 0 0 0 0 0
         assert!(is_optical_bridge_active("config interface 'wan_bridge'\n\toption proto 'none'\n\toption auto '1'\n", false));
         assert!(!is_optical_bridge_active("config interface 'wan_bridge'\n\toption disabled '1'\n", false));
         assert!(is_optical_bridge_active("", true));
+
+        // Case 8: Realtek Taurus PON netdev (`pon0` / `pon0.41`) is recognized as optical WAN
+        let dev_taurus = "\
+eth0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+pon0: 200 2 0 0 0 0 0 0 200 2 0 0 0 0 0 0
+pon0.41: 9000 90 0 0 0 0 0 0 8000 80 0 0 0 0 0 0
+";
+        let rt_taurus = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\npon0.41\t00000000\t01006464\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        let c8 = select_home_wan_cand(dev_taurus, rt_taurus, "", "", |n| matches!(n, "pon0" | "pon0.41"))
+            .expect("taurus pon0.41 WAN");
+        assert_eq!(c8.name, "pon0.41");
+        assert!(c8.has_default);
+    }
+
+    #[test]
+    fn x86_64_eth0_wan_is_selected_while_dsa_lower_eth0_conduit_remains_excluded() {
+        let dir = std::env::temp_dir().join(format!("ferro_net_x86_eth0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/class/net/eth0")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/eth1")).unwrap();
+
+        let uci_x86 = "\
+config interface 'lan'
+\toption device 'eth1'
+\toption proto 'static'
+
+config interface 'wan'
+\toption device 'eth0'
+\toption proto 'dhcp'
+";
+        assert_eq!(parse_uci_wan_devices(uci_x86), vec!["eth0".to_string()]);
+        let dev_x86 = "\
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+  eth0: 555000 500 0 0 0 0 0 0 333000 300 0 0 0 0 0 0
+  eth1: 111000 100 0 0 0 0 0 0 222000 200 0 0 0 0 0 0
+";
+        let rt_eth0 = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+";
+        let cand = select_home_wan_cand_in(Some(&dir), dev_x86, rt_eth0, "", uci_x86, |n| {
+            matches!(n, "eth0" | "eth1")
+        })
+        .expect("x86_64 eth0 WAN must be selected");
+        assert_eq!(cand.name, "eth0");
+        assert!(cand.up);
+        assert!(cand.has_default);
+        assert_eq!(cand.rx_bytes, 555000);
+
+        // Once `/sys/class/net/lan1/lower_eth0` marks eth0 as a DSA master conduit, it is excluded!
+        fs::create_dir_all(dir.join("sys/class/net/lan1/lower_eth0")).unwrap();
+        let default_map = parse_default_route_devs(rt_eth0);
+        assert!(!is_physical_wan_in(
+            Some(&dir),
+            "eth0",
+            &["eth0".to_string()],
+            &default_map,
+            uci_x86
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gl_mt3600be_eth0_wan_is_selected_while_bt8_dsa_lower_eth0_conduit_is_excluded() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferro_net_filogic_eth0_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sys/class/net/eth0")).unwrap();
+        fs::create_dir_all(dir.join("sys/class/net/eth1")).unwrap();
+
+        let uci_mt3600 = "\
+config interface 'lan'
+\toption device 'eth1'
+\toption proto 'static'
+
+config interface 'wan'
+\toption device 'eth0'
+\toption proto 'dhcp'
+";
+        assert_eq!(parse_uci_wan_devices(uci_mt3600), vec!["eth0".to_string()]);
+        let dev_mt3600 = "\
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+  eth0: 888000 800 0 0 0 0 0 0 444000 400 0 0 0 0 0 0
+  eth1: 111000 100 0 0 0 0 0 0 222000 200 0 0 0 0 0 0
+";
+        let rt_eth0 = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+";
+        let cand = select_home_wan_cand_in(Some(&dir), dev_mt3600, rt_eth0, "", uci_mt3600, |n| {
+            matches!(n, "eth0" | "eth1")
+        })
+        .expect("GL-MT3600BE eth0 2.5G WAN must be selected");
+        assert_eq!(cand.name, "eth0");
+        assert!(cand.up);
+        assert!(cand.has_default);
+        assert_eq!(cand.rx_bytes, 888000);
+
+        fs::create_dir_all(dir.join("sys/class/net/lan1/lower_eth0")).unwrap();
+        let default_map = parse_default_route_devs(rt_eth0);
+        assert!(!is_physical_wan_in(
+            Some(&dir),
+            "eth0",
+            &["eth0".to_string()],
+            &default_map,
+            uci_mt3600
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

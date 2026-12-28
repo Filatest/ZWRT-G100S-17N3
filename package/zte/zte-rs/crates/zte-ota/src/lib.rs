@@ -13,8 +13,13 @@ mod transport;
 pub mod watchdog;
 
 pub use board::{
-    validate_compat_invariant, CompatInvariant, FlashTopology, FIT_HARD_LIMIT_BYTES,
-    KERNEL_PARTITION_BYTES,
+    is_disallowed_ota_image_for_topology, is_forbidden_ota_artifact, is_realtek_taurus_board,
+    is_taurus_board_id, is_transit_image_filename_for_topology, validate_compat_invariant,
+    validate_taurus_fitblk_sizes, CompatInvariant, FlashTopology, FIT_HARD_LIMIT_BYTES,
+    KERNEL_PARTITION_BYTES, SYZYGY_FIT_HARD_LIMIT_BYTES, SYZYGY_KERNEL_PARTITION_BYTES,
+    TAURUS_FITBLK_COMPAT_VERSION, TAURUS_FIT_HARD_LIMIT_BYTES, TAURUS_ITB_HARD_LIMIT_BYTES,
+    TAURUS_KERNEL_HARD_LIMIT_BYTES, TAURUS_KERNEL_IMAGE_LIMIT_BYTES, TAURUS_MIN_UBI_DEVICE_BYTES,
+    TAURUS_UBI_MIN_BYTES,
 };
 pub use transaction::{
     boot_confirm, boot_confirm_with_probe, confirm_attempt, confirm_attempt_with_probe,

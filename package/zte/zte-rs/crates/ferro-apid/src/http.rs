@@ -19,6 +19,8 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_OTA_UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum `.tar.gz` config archive size accepted exclusively on `POST /api/system/backup/restore`.
 pub const MAX_BACKUP_RESTORE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum encrypted `.ferro` vault payload size accepted on `POST /api/system/vault/{preview,import}`.
+pub const MAX_VAULT_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum raw file size accepted exclusively on `POST /api/services/filetransfer`.
 pub const MAX_FILETRANSFER_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum `.apk` package archive size accepted exclusively on `POST /api/system/packages/upload`.
@@ -442,6 +444,11 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
     let norm_path = normalize_api_path(&path);
     let is_ota_upload = method == "POST" && norm_path == "/api/system/ota/upload";
     let is_backup_restore = method == "POST" && norm_path == "/api/system/backup/restore";
+    let is_vault_upload = method == "POST"
+        && matches!(
+            norm_path.as_str(),
+            "/api/system/vault/preview" | "/api/system/vault/import"
+        );
     let is_filetransfer = method == "POST" && norm_path == "/api/services/filetransfer";
     let is_pkg_upload = method == "POST" && norm_path == "/api/system/packages/upload";
     let max_body_bytes = if is_pkg_upload {
@@ -450,6 +457,8 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
         MAX_FILETRANSFER_BYTES
     } else if is_backup_restore {
         MAX_BACKUP_RESTORE_BYTES
+    } else if is_vault_upload {
+        MAX_VAULT_UPLOAD_BYTES
     } else if is_ota_upload {
         MAX_OTA_UPLOAD_CHUNK_BYTES
     } else {
@@ -509,6 +518,8 @@ pub fn read_http_request<R: Read>(stream: &mut R) -> Result<HttpRequest, ReadHtt
                         "file upload exceeds 16 MiB"
                     } else if is_backup_restore {
                         "backup archive exceeds 8 MiB"
+                    } else if is_vault_upload {
+                        "encrypted vault payload exceeds 4 MiB"
                     } else if is_ota_upload {
                         "firmware upload chunk exceeds 2 MiB"
                     } else {

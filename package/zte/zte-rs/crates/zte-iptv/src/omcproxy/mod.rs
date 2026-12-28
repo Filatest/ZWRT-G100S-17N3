@@ -118,11 +118,7 @@ pub fn main_zte_iptv_omcproxy(args: &[String]) -> i32 {
     unsafe {
         timerfd_settime(rt.tmr_fd, 0, &its, std::ptr::null_mut());
     }
-    let mut tev = epoll_event {
-        events: EPOLLIN,
-        pad: 0,
-        data: rt.tmr_fd as u64,
-    };
+    let mut tev = epoll_event::new(EPOLLIN, rt.tmr_fd as u64);
     unsafe {
         libc_ffi::epoll_ctl(rt.ep_fd, EPOLL_CTL_ADD, rt.tmr_fd, &mut tev);
     }

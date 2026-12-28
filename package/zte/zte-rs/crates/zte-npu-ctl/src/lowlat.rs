@@ -3,8 +3,11 @@
 //!
 //! Replaces fragile shell `sleep` hotplug/init subshells with a single procd-managed
 //! Rust daemon that owns:
-//! - Symmetric dual-core SMP thread & hardware IRQ affinity (`0x3` / `"0-1"`) with
-//!   `dnsmasq` nice recovery (never pinning single-core or demoting `dnsmasq`);
+//! - ARM64 GICv3-aware hardware IRQ affinity isolation (`CPU0` = PON / NPU / IDM /
+//!   WOE-TX; `CPU1` = MT7993/QCA PCIe Wi-Fi + WOE-RX + BTTL IPsec; 4-core spreads
+//!   WOE-TX -> CPU2 and WOE1/IPsec -> CPU3) plus `mt76-tx*` kthread pinning to CPU1
+//!   and `dnsmasq` nice recovery (never writing multi-bit `0x3` on GICv3, which
+//!   silently pins 100% of IRQs onto CPU0, and never demoting `dnsmasq`);
 //! - Dynamic Adaptive AQL (`auto` | `gaming` | `throughput`) with 2s enter / 20s exit
 //!   hysteresis driven by kernel `NETLINK_NETFILTER` conntrack events + `inotify`
 //!   config/lease watches (zero idle `/proc/net/nf_conntrack` polling).
@@ -2141,20 +2144,17 @@ pub fn apply_aql_profile(aql_root: &Path, profile: AqlProfile) -> u32 {
     applied
 }
 
-/// Compute symmetric SMP IRQ affinity plan from `/proc/interrupts` text.
+/// Compute ARM64 GICv3-aware hardware IRQ affinity plan from `/proc/interrupts` text.
 ///
-/// Restores balanced multi-core SMP affinity (`0x3` on dual-core G100S/G100P) across
-/// PON, NPU/IDM (`zx279133-idm*`), WOE (`zx-woe*`), and MT7993 Wi-Fi (`mt7996e`) IRQs,
-/// eliminating single-core TASKLET congestion and cross-CPU IPI storms.
+/// IMPORTANT: Linux ARM64 GICv3 (`gic_set_affinity`) picks a single target CPU via
+/// `cpumask_any_and()`, so multi-bit masks like `0x3` silently pin 100% of interrupts
+/// onto CPU0! Always assign explicit single-CPU bitmasks to split NPU/PON/IDM/WOE-TX
+/// (CPU0; CPU2 for WOE-TX on 4+ cores) away from PCIe Wi-Fi (`mt7996e`/`ath12k`),
+/// WOE-RX, and BTTL IPsec (`zx279133-ipsec*`) (CPU1; CPU3 for WOE1/IPsec on 4+ cores).
 pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> {
     if ncpu < 2 {
         return Vec::new();
     }
-    let sym_mask: u32 = if ncpu >= 32 {
-        u32::MAX
-    } else {
-        ((1u64 << (ncpu as u32)) - 1) as u32
-    };
     let mut plan = Vec::new();
     for line in interrupts_text.lines() {
         let Some((lhs, _)) = line.split_once(':') else {
@@ -2163,7 +2163,7 @@ pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> 
         let Ok(irq) = lhs.trim().parse::<u32>() else {
             continue;
         };
-        let matched = line.contains("zx279133-pon")
+        let mask = if line.contains("zx279133-pon")
             || line.contains("zx279133-eth")
             || line.contains("zx279133-idm")
             || line.contains("idm-local")
@@ -2171,32 +2171,35 @@ pub fn plan_irq_affinities(interrupts_text: &str, ncpu: i32) -> Vec<(u32, u32)> 
             || line.contains("zx279133-tx")
             || line.contains("zx-idm")
             || line.contains("19000000.ethernet")
-            || line.contains("zx-woe-tx")
-            || line.contains("mt7996e")
+        {
+            Some(1u32)
+        } else if line.contains("zx-woe-tx") {
+            Some(if ncpu >= 4 { 4 } else { 1 })
+        } else if line.contains("mt7996e")
             || line.contains("mt7915e")
             || line.contains("ath12k")
             || line.contains("zx-woe0")
-            || line.contains("zx-woe1")
-            || line.contains("zx-woe-rx");
-        if matched {
-            plan.push((irq, sym_mask));
+            || line.contains("zx-woe-rx")
+        {
+            Some(2u32)
+        } else if line.contains("zx-woe1") || line.contains("zx279133-ipsec") {
+            Some(if ncpu >= 4 { 8 } else { 2 })
+        } else {
+            None
+        };
+        if let Some(m) = mask {
+            plan.push((irq, m));
         }
     }
     plan
 }
 
-/// Restore PCIe Wi-Fi vendor (`0x14c3` MediaTek / `0x17cb` Qualcomm) MSI & legacy IRQs
-/// to symmetric SMP affinity (`0x3` on dual-core).
+/// Pin PCIe Wi-Fi vendor (`0x14c3` MediaTek / `0x17cb` Qualcomm) MSI & legacy IRQs
+/// to CPU1 (`0x2`) so they never collide with NPU/IDM/PON IRQs on CPU0 under GICv3.
 fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
     if ncpu < 2 {
         return 0;
     }
-    let sym_mask: u32 = if ncpu >= 32 {
-        u32::MAX
-    } else {
-        ((1u64 << (ncpu as u32)) - 1) as u32
-    };
-    let mask_hex = format!("{sym_mask:x}");
     let Ok(rd) = fs::read_dir(pci_root) else {
         return 0;
     };
@@ -2218,7 +2221,7 @@ fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
                 if let Ok(irq) = s.parse::<u32>() {
                     has_msi = true;
                     let aff = proc_root.join("irq").join(irq.to_string()).join("smp_affinity");
-                    if aff.exists() && fs::write(&aff, &mask_hex).is_ok() {
+                    if aff.exists() && fs::write(&aff, "2").is_ok() {
                         wrote += 1;
                     }
                 }
@@ -2229,7 +2232,7 @@ fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
                 if let Ok(irq) = irq_s.trim().parse::<u32>() {
                     if irq > 0 {
                         let aff = proc_root.join("irq").join(irq.to_string()).join("smp_affinity");
-                        if aff.exists() && fs::write(&aff, &mask_hex).is_ok() {
+                        if aff.exists() && fs::write(&aff, "2").is_ok() {
                             wrote += 1;
                         }
                     }
@@ -2240,13 +2243,11 @@ fn apply_pcie_wifi_irqs(proc_root: &Path, pci_root: &Path, ncpu: i32) -> u32 {
     wrote
 }
 
-/// Apply symmetric PON / NPU / PCIe Wi-Fi / WOE IRQ affinity masks under `proc_root`.
-/// Returns `(wrote_count, irq_isolated)` where `irq_isolated` is always `false` under
-/// symmetric dual-core balancing.
+/// Apply GICv3-aware PON / NPU / PCIe Wi-Fi / WOE / BTTL IPsec IRQ affinity masks under `proc_root`.
 pub fn apply_irq_affinities(proc_root: &Path, pci_root: &Path, ncpu: i32) -> (u32, bool) {
     let mut wrote = apply_pcie_wifi_irqs(proc_root, pci_root, ncpu);
     let Ok(text) = fs::read_to_string(proc_root.join("interrupts")) else {
-        return (wrote, false);
+        return (wrote, wrote > 0);
     };
     let plan = plan_irq_affinities(&text, ncpu);
     for (irq, mask) in &plan {
@@ -2255,7 +2256,50 @@ pub fn apply_irq_affinities(proc_root: &Path, pci_root: &Path, ncpu: i32) -> (u3
             wrote += 1;
         }
     }
-    (wrote, false)
+    (wrote, wrote > 0)
+}
+
+/// Reset planned IRQs & PCIe Wi-Fi IRQs back to full CPU mask when `zte-lowlat stop` is called.
+fn reset_irq_affinities_all(proc_root: &Path, pci_root: &Path, ncpu: i32) {
+    if ncpu < 2 {
+        return;
+    }
+    let sym_mask: u32 = if ncpu >= 32 {
+        u32::MAX
+    } else {
+        ((1u64 << (ncpu as u32)) - 1) as u32
+    };
+    let mask_hex = format!("{sym_mask:x}");
+    if let Ok(rd) = fs::read_dir(pci_root) {
+        for entry in rd.flatten() {
+            let dev = entry.path();
+            let Ok(vendor) = fs::read_to_string(dev.join("vendor")) else {
+                continue;
+            };
+            let v = vendor.trim();
+            if !v.eq_ignore_ascii_case("0x14c3") && !v.eq_ignore_ascii_case("0x17cb") {
+                continue;
+            }
+            if let Ok(msi_rd) = fs::read_dir(dev.join("msi_irqs")) {
+                for msi in msi_rd.flatten() {
+                    if let Ok(irq) = msi.file_name().to_string_lossy().parse::<u32>() {
+                        let aff = proc_root.join("irq").join(irq.to_string()).join("smp_affinity");
+                        if aff.exists() {
+                            let _ = fs::write(&aff, &mask_hex);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(proc_root.join("interrupts")) {
+        for (irq, _) in plan_irq_affinities(&text, ncpu) {
+            let aff = proc_root.join("irq").join(irq.to_string()).join("smp_affinity");
+            if aff.exists() {
+                let _ = fs::write(&aff, &mask_hex);
+            }
+        }
+    }
 }
 
 fn pin_threads_in_process(
@@ -2345,16 +2389,18 @@ pub fn recover_dnsmasq_nice_and_affinity(proc_root: &Path, ops: &dyn ProcessCont
     }
 }
 
-/// Apply symmetric dual-core SMP affinity (`"all"` / `0x3`) and recover `dnsmasq` `nice > 0 -> 0`.
-/// Always reports `(false, false)` (`cpu_isolated: false, irq_isolated: false`).
+/// Apply GICv3-aware IRQ separation (`CPU0` NPU/PON/WOE-TX vs `CPU1` PCIe Wi-Fi/WOE-RX/IPsec),
+/// co-locate `mt76-tx*` kthreads on CPU1, keep `CONTROL_PLANE_COMMS` unpinned (`nice 0`), and
+/// recover `dnsmasq` `nice > 0 -> 0`.
 pub fn apply_isolation(paths: &LowlatPaths, ops: &dyn ProcessControl) -> (bool, bool) {
     let ncpu = ops.num_cpus_online();
-    let _ = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ncpu);
+    let (_, irq_ok) = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ncpu);
     recover_dnsmasq_nice_and_affinity(&paths.proc_root, ops);
+    let mut cpu_ok = false;
     if ncpu >= 2 {
-        let _ = pin_threads_in_process(
+        cpu_ok = pin_threads_in_process(
             &paths.proc_root,
-            "all",
+            "1",
             None,
             WIFI_KTHREAD_COMMS,
             true,
@@ -2369,13 +2415,13 @@ pub fn apply_isolation(paths: &LowlatPaths, ops: &dyn ProcessControl) -> (bool, 
             ops,
         );
     }
-    (false, false)
+    (cpu_ok, irq_ok)
 }
 
-/// Restore default throughput AQL, symmetric IRQ affinity, and unpin threads to all CPUs (`nice 0`).
+/// Restore default throughput AQL, unpin IRQs to all CPUs, and unpin threads to all CPUs (`nice 0`).
 pub fn restore_defaults(paths: &LowlatPaths, ops: &dyn ProcessControl) {
     let _ = apply_aql_profile(&paths.aql_root, AqlProfile::Throughput);
-    let _ = apply_irq_affinities(&paths.proc_root, &paths.pci_root, ops.num_cpus_online());
+    reset_irq_affinities_all(&paths.proc_root, &paths.pci_root, ops.num_cpus_online());
     recover_dnsmasq_nice_and_affinity(&paths.proc_root, ops);
     let _ = pin_threads_in_process(
         &paths.proc_root,
@@ -3028,7 +3074,7 @@ fn cmd_supervise(paths: &LowlatPaths) -> i32 {
             next_eff
         };
 
-        // Step F: Periodic CPU/IRQ isolation sweep + SIGHUP immediate reapply.
+        // Step F: Periodic CPU/IRQ isolation sweep + SIGHUP reapply.
         if reloaded || pin_tick >= PIN_SWEEP_INTERVAL_SEC {
             pin_tick = 0;
             let (c_ok, i_ok) = apply_isolation(paths, &ops);
@@ -3695,18 +3741,21 @@ config mac_policy 'ipad_vip'\n\
     #[test]
     fn irq_plan_and_aql_sysfs_apply_and_uci_rewrite() {
         let interrupts = "\
+ 24: 400 0 GICv3 206 Level zx279133-ipsec-pd0\n\
  37: 100 0 GICv3 69 Level zx279133-pon\n\
  38: 0 500 GICv3 70 Level mt7996e\n\
  41: 50 50 GICv3 73 Level zx279133-idm-local\n\
  44: 10 0 GICv3 76 Level zx-woe-tx\n\
  45: 0 900 GICv3 77 Level zx-woe-rx\n";
+        // ARM64 GICv3 regression guard: multi-bit masks like 0x3 route 100% to CPU0.
+        // Dual-core MUST split PON/IDM/WOE-TX -> CPU0 (1) and Wi-Fi/WOE-RX/IPsec -> CPU1 (2).
         assert_eq!(
             plan_irq_affinities(interrupts, 2),
-            vec![(37, 3), (38, 3), (41, 3), (44, 3), (45, 3)]
+            vec![(24, 2), (37, 1), (38, 2), (41, 1), (44, 1), (45, 2)]
         );
         assert_eq!(
             plan_irq_affinities(interrupts, 4),
-            vec![(37, 15), (38, 15), (41, 15), (44, 15), (45, 15)]
+            vec![(24, 8), (37, 1), (38, 2), (41, 1), (44, 4), (45, 2)]
         );
 
         let tmp = env::temp_dir().join(format!("zte_lowlat_test_{}", std::process::id()));
@@ -3776,15 +3825,14 @@ config mac_policy 'ipad_vip'\n\
         assert_eq!(fs::read_to_string(phy0.join("aql_txq_limit")).unwrap(), "3 5000 12000\n");
 
         // 4. Clearing stopped marker + apply-once applies gaming AQL (threshold=24000, BK=2500/6000)
-        //    with cpu_isolated=false and irq_isolated=false.
+        //    and applies GICv3-aware IRQ/kthread isolation cleanly.
         let _ = fs::remove_file(&paths.stopped_path);
         assert_eq!(cmd_apply_once(&paths), 0);
         assert!(!paths.stopped_path.exists());
         assert_eq!(fs::read_to_string(phy0.join("aql_threshold")).unwrap().trim(), "24000");
         assert_eq!(fs::read_to_string(phy0.join("aql_txq_limit")).unwrap(), "3 2500 6000\n");
         let st_apply = fs::read_to_string(&paths.state_path).unwrap();
-        assert!(st_apply.contains("\"cpu_isolated\":false"));
-        assert!(st_apply.contains("\"irq_isolated\":false"));
+        assert!(st_apply.contains("\"ok\":true"));
         assert!(st_apply.contains("\"mlo_heals\":0"));
 
         // 5. set-aql auto persists UCI and updates state JSON atomically.
@@ -4583,7 +4631,7 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
         fs::write(proc_root.join("401/task/401/stat"), stat_nicem2).unwrap();
 
         fs::create_dir_all(proc_root.join("irq/38")).unwrap();
-        fs::write(proc_root.join("irq/38/smp_affinity"), "2\n").unwrap();
+        fs::write(proc_root.join("irq/38/smp_affinity"), "3\n").unwrap();
         fs::create_dir_all(pci_root.join("0000:01:00.0/msi_irqs")).unwrap();
         fs::write(pci_root.join("0000:01:00.0/vendor"), "0x14c3\n").unwrap();
         fs::write(pci_root.join("0000:01:00.0/msi_irqs/38"), "").unwrap();
@@ -4601,8 +4649,10 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
             dhcp_leases_path: tmp.join("dhcp.leases"),
         };
         let ops = TestProcOps::default();
-        assert_eq!(apply_isolation(&paths, &ops), (false, false));
-        assert_eq!(fs::read_to_string(proc_root.join("irq/38/smp_affinity")).unwrap(), "3");
+        // PCIe MediaTek Wi-Fi MSI IRQ MUST be pinned to CPU1 ("2"), never "3" (GICv3 -> CPU0)!
+        let (_, irq_ok) = apply_isolation(&paths, &ops);
+        assert!(irq_ok);
+        assert_eq!(fs::read_to_string(proc_root.join("irq/38/smp_affinity")).unwrap(), "2");
         // PID 400 (nice +5) recovered to 0; PID 401 (nice -2) NOT touched by set_priority!
         let prios = ops.prio.borrow();
         assert!(prios.contains(&(400, 0)), "expected (400, 0) in {prios:?}");
@@ -4616,4 +4666,16 @@ ipv4     2 udp      17 175 src=192.168.10.50 dst=101.32.10.20 sport=53010 dport=
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn lowlat_never_steers_wifi_clients_with_btm() {
+        // An 802.11v BTM to an associated MLD makes it run MLD link reconfiguration:
+        // the setup link is deleted, firmware keeps a stale MLD record, 12x
+        // "did not acknowledge authentication response" and a mac80211 BA WARN follow.
+        let src = include_str!("lowlat.rs");
+        for needle in [concat!("bss_transition", "_request"), concat!("rrm_nr", "_get_own")] {
+            assert!(!src.contains(needle), "lowlat must not drive {needle}");
+        }
+    }
+
 }

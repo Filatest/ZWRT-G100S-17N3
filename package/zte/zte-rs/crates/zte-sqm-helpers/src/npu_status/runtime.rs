@@ -133,14 +133,27 @@ pub fn read_hwmon_temps() -> (Option<String>, Option<String>, Option<String>) {
             continue;
         };
         match name.as_str() {
-            "zx279133_pvt" | "mt7996_phy0.0" | "mt7996_phy0.1" => {
+            "zx279133_pvt"
+            | "zx279132_pvt"
+            | "mt7996_phy0.0"
+            | "mt7996_phy0.1"
+            | "mt7915_phy0"
+            | "mt7915_phy1"
+            | "ath12k_hwmon" => {
                 let Some(raw) = read_first_line(&temp_path) else {
                     continue;
                 };
                 match name.as_str() {
-                    "zx279133_pvt" if t_cpu.is_none() => t_cpu = format_mdeg(&raw),
-                    "mt7996_phy0.0" if t_w24.is_none() => t_w24 = format_mdeg(&raw),
-                    "mt7996_phy0.1" if t_w5.is_none() => t_w5 = format_mdeg(&raw),
+                    "zx279133_pvt" | "zx279132_pvt" if t_cpu.is_none() => t_cpu = format_mdeg(&raw),
+                    "mt7996_phy0.0" | "mt7915_phy0" if t_w24.is_none() => t_w24 = format_mdeg(&raw),
+                    "mt7996_phy0.1" | "mt7915_phy1" if t_w5.is_none() => t_w5 = format_mdeg(&raw),
+                    "ath12k_hwmon" => {
+                        if t_w24.is_none() {
+                            t_w24 = format_mdeg(&raw);
+                        } else if t_w5.is_none() {
+                            t_w5 = format_mdeg(&raw);
+                        }
+                    }
                     _ => {}
                 }
             }

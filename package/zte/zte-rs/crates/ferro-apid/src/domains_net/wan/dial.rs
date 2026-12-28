@@ -197,56 +197,61 @@ pub(crate) fn execute_wan_redial(
         wait_ms = monotonic_ms().saturating_sub(wait_start);
         steps.push("wait_release");
 
-        // Step 3: Patch 749 NPU hardware flowtable flush for this WAN binding
-        let fs_ops = RealTopologyFs::new();
-        match resolve_wan_binding_with_sid(&fs_ops, name, opt_sid) {
-            Ok(binding) => {
-                flush_ifindex = binding.ifindex;
-                flush_vlan_id = binding.vlan_id;
-                flush_pppoe_sid = binding.pppoe_sid;
-                let mut identity = WanLineIdentity {
-                    logical_wan_id: name.to_string(),
-                    board_id: board.board_id.clone(),
-                    lower_device: name.to_string(),
-                    lower_ifindex: binding.ifindex,
-                    vlan_id: binding.vlan_id,
-                    pppoe_session_id: binding.pppoe_sid,
-                    connection_generation: 1,
-                    routing_table: 100,
-                    policy_generation: 1,
-                    observed_wanid_mask: 0,
-                };
-                let ctl = LinuxNpuCtl::new();
-                match flush_wan_binding(&mut identity, &ctl, true) {
-                    Ok(outcome) => {
-                        flush_convergence = outcome.convergence.as_str().to_string();
-                        flush_wanid_mask = outcome.wanid_mask;
-                        flush_matched = outcome.matched;
-                        flush_flushed = outcome.flushed;
-                        flush_hw_prog = match outcome.convergence {
-                            FlushConvergenceState::NoActiveFlows
-                            | FlushConvergenceState::FlushedResyncPending => HwProgrammed::True,
-                            FlushConvergenceState::PartialFlushDegraded { .. } => {
-                                HwProgrammed::False
-                            }
-                            FlushConvergenceState::UnsupportedByKernel
-                            | FlushConvergenceState::AmbiguousBindingSkipped
-                            | FlushConvergenceState::Failed { .. } => HwProgrammed::Unknown,
-                        };
-                    }
-                    Err(_) => {
-                        flush_convergence = "failed".to_string();
-                        flush_hw_prog = HwProgrammed::Unknown;
+        // Step 3: Patch 749 NPU hardware flowtable flush for this WAN binding (ZTE ZX27913x only)
+        if !board.is_zte() || !Path::new(zte_sys::uapi_npu::ZTE_NPU_CTL_DEV_PATH).exists() {
+            flush_convergence = "not_applicable".to_string();
+            flush_hw_prog = HwProgrammed::NotApplicable;
+        } else {
+            let fs_ops = RealTopologyFs::new();
+            match resolve_wan_binding_with_sid(&fs_ops, name, opt_sid) {
+                Ok(binding) => {
+                    flush_ifindex = binding.ifindex;
+                    flush_vlan_id = binding.vlan_id;
+                    flush_pppoe_sid = binding.pppoe_sid;
+                    let mut identity = WanLineIdentity {
+                        logical_wan_id: name.to_string(),
+                        board_id: board.board_id.clone(),
+                        lower_device: name.to_string(),
+                        lower_ifindex: binding.ifindex,
+                        vlan_id: binding.vlan_id,
+                        pppoe_session_id: binding.pppoe_sid,
+                        connection_generation: 1,
+                        routing_table: 100,
+                        policy_generation: 1,
+                        observed_wanid_mask: 0,
+                    };
+                    let ctl = LinuxNpuCtl::new();
+                    match flush_wan_binding(&mut identity, &ctl, true) {
+                        Ok(outcome) => {
+                            flush_convergence = outcome.convergence.as_str().to_string();
+                            flush_wanid_mask = outcome.wanid_mask;
+                            flush_matched = outcome.matched;
+                            flush_flushed = outcome.flushed;
+                            flush_hw_prog = match outcome.convergence {
+                                FlushConvergenceState::NoActiveFlows
+                                | FlushConvergenceState::FlushedResyncPending => HwProgrammed::True,
+                                FlushConvergenceState::PartialFlushDegraded { .. } => {
+                                    HwProgrammed::False
+                                }
+                                FlushConvergenceState::UnsupportedByKernel
+                                | FlushConvergenceState::AmbiguousBindingSkipped
+                                | FlushConvergenceState::Failed { .. } => HwProgrammed::Unknown,
+                            };
+                        }
+                        Err(_) => {
+                            flush_convergence = "failed".to_string();
+                            flush_hw_prog = HwProgrammed::Unknown;
+                        }
                     }
                 }
-            }
-            Err(WanBindingResolveError::AmbiguousSharedBindingNeedsSid { .. }) => {
-                flush_convergence = "ambiguous_binding_skipped".to_string();
-                flush_hw_prog = HwProgrammed::Unknown;
-            }
-            Err(_) => {
-                flush_convergence = "skipped_no_binding".to_string();
-                flush_hw_prog = HwProgrammed::NotApplicable;
+                Err(WanBindingResolveError::AmbiguousSharedBindingNeedsSid { .. }) => {
+                    flush_convergence = "ambiguous_binding_skipped".to_string();
+                    flush_hw_prog = HwProgrammed::Unknown;
+                }
+                Err(_) => {
+                    flush_convergence = "skipped_no_binding".to_string();
+                    flush_hw_prog = HwProgrammed::NotApplicable;
+                }
             }
         }
         steps.push("npu_flush");

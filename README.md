@@ -1,6 +1,6 @@
-# FerroOS 6.1.1 · 铁核旗舰版
+# FerroOS 6.1.3 · 铁核旗舰版
 
-[![稳定版 6.1.1](https://img.shields.io/badge/FerroOS-6.1.1-0759c7)][release] ![稳定通道序号 611](https://img.shields.io/badge/OTA-611-087d72) [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-273b52)][kmods] [![OpenWrt 25.12](https://img.shields.io/badge/OpenWrt-25.12-007da5)](https://openwrt.org/) [![GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-536175)](COPYING)
+[![稳定版 6.1.3](https://img.shields.io/badge/FerroOS-6.1.3-0759c7)][release] ![稳定通道序号 613](https://img.shields.io/badge/OTA-613-087d72) [![Linux 7.3.10](https://img.shields.io/badge/Linux-7.3.10-273b52)][kmods] [![OpenWrt 25.12](https://img.shields.io/badge/OpenWrt-25.12-007da5)](https://openwrt.org/) [![GPL-2.0-only](https://img.shields.io/badge/license-GPL--2.0--only-536175)](COPYING)
 
 面向中兴 ZTE ZXEN **G100S-17N3、G100P-17N3、G100P-17N6** 的开源全栈 **C + Rust** 10G 光猫路由系统，把光纤接入、Wi-Fi 7、FTTR 和硬件转发放进同一个 Web 工作台。
 
@@ -8,17 +8,17 @@
 
 > **已有 FerroOS？** 优先在「系统设置 → 常规与固件」检查更新。**仍在原厂系统？** 先看下方机型表和迁移指南，不要把日常升级包写进原厂分区。
 
-## 6.1.1 核心亮点
+## 6.1.3 核心亮点
 
 | 功能 | 本版变化 | 在哪里查看 |
 | :-- | :-- | :-- |
-| **环形工作台** | Apple 液态玻璃风格的亮白圆环显示 CPU、内存和硬件转发占比。内存按实际容量分段，点击圆环查看明细；活跃应用改为单行显示。 | 网络总览 |
-| **NPU 与 IPsec** | 新增 ZCAM 流表、BTTL 硬件引擎和流表接口状态。IPsec 的 XFRM 软件流表可单独开关，默认关闭。 | 流控与加速 → NPU 隧道加速 |
-| **直连硬件旁路** | 在 TPROXY 模式下，可为 `DIRECT` 流量启用硬件旁路，分别配置 IPv4、IPv6 直连网段。 | 安全与代理 → TPROXY 直连硬件旁路 |
-| **DNS 极速缓存** | 选择开启后，过期不超过 60 秒的记录可先应答，再后台更新。默认关闭。 | DNS 策略 |
-| **转发与漫游** | 合入上游 15 项改进，涵盖桥接漫游后的旧流清理、收包校验、以太网流控、无线桥接、ZMesh 漫游与多厂商互通、IPTV 机顶盒 DNS 和组播表扩容。另修复 BCM-NAT 永久映射的硬件转发判断。 | 在线终端、Mesh 与 IPTV |
+| **Wi-Fi 7 硬件卸载与 MLO** | `woe_ddr` 扩容至 48 MiB（Band0 7168 / Band1 16384 Token）并启用 MT7993 原生 HW RRO 3.1 硬件重排与 L1 SER 恢复；修复 Wi-Fi 7 MLO 关联阻塞与高负载游戏抖动。 | 网络总览、无线与 Wi-Fi 7 |
+| **开机 Wi-Fi 联网门禁** | 冷启动阶段暂缓广播 Wi-Fi，待全部系统服务就绪且路由 WAN 连通后自动释放；离线或旁路由场景按超时与安全兜底放行，避免终端连上无网热区。 | 系统设置、无线日志 |
+| **网络总览分核主频** | CPU 圆环下方直接展示每个核心的实时占用率与运行主频，免点击弹窗即可查看双核/多核调度与调频状态。 | 网络总览 |
+| **FTTR 32 从猫与漫游互通** | FTTR 在线管理容量扩容至 32 台从猫；优化 ZMesh 与 `usteer` 跨厂漫游参数，合入上游 ZWRT 光口与 EPON 兼容性更新。 | 光猫与 FTTR、无线漫游 |
+| **NPU、直连旁路与环形工作台** | 延续 ZCAM 流表、BTTL IPsec 硬件加速、TPROXY 直连硬件旁路、DNS 极速缓存与液态玻璃环形工作台。 | 流控与加速、安全与代理 |
 
-在 **512 MiB** 机型上，约 **91 MiB** 由硬件引擎独占，Linux 可见约 **389 MiB**，其余为内核等系统开销。可用内存是可见内存的一部分，随负载变化。各机型按实际检测值显示。
+在 **512 MiB** 机型上，约 **107 MiB** 由 NPU 与 48 MiB WOE 硬件引擎独占，Linux 可见约 **373 MiB**，其余为内核等系统开销。可用内存是可见内存的一部分，随负载变化。各机型按实际检测值显示。
 
 ### NPU：从策略分流到显式流表
 
@@ -53,7 +53,7 @@
 
 1. 先导出配置，单独备份自装应用数据，确认供电稳定。
 2. 在「系统设置 → 常规与固件」检查更新，核对目标版本、板型及保留配置选项，再下载升级。重启后检查版本、网络、无线和应用状态。
-3. 本版稳定通道为 **`6.1.1` / `seq=611`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的 `.bin`。
+3. 本版稳定通道为 **`6.1.3` / `seq=613`**。客户端检查[更新清单][ota]、[清单签名][ota-sig]、镜像签名与防降级序号。离线升级只上传对应板型的 `.bin`。
 4. 安装内核模块时使用[本版签名软件源][kmods]。内核版本相同也要核对构建 ABI，勿混装其他版本的模块或强行忽略依赖。
 
 ### 常用命令
@@ -79,7 +79,7 @@ npu-qos flow --help
 | 主题 | 源码与文档 |
 | --- | --- |
 | 新手与排障 | **[常见问题与排障速查](docs/FAQ_TROUBLESHOOTING_ZH.md)** · [512M 安装与升级指南](docs/INSTALL_GUIDE_ZH.md) · [256M 移植指南](docs/G100P_256M_PORT_ZH.md) · **[内置硬件加速 IPsec 网关教程](docs/IPSEC_SEC_OFFLOAD_GUIDE_ZH.md)** |
-| 平台与硬件 | [设备树与内核](target/linux/zte/) · [硬件档案](docs/HARDWARE_ROADMAP_ZH.md) · [01 NPU、流控与调频](docs/architecture/01-zx279133-npu-sqm-cpufreq.md) · [IPsec SEC 硬件加速指南](docs/IPSEC_SEC_OFFLOAD_GUIDE_ZH.md) |
+| 平台与硬件 | [设备树与内核](target/linux/zte/) · [多平台支持矩阵](docs/SUPPORTED_DEVICES.md) · [天邑 TYFZA1 适配](docs/boards/tyfza1.md) · [硬件档案](docs/HARDWARE_ROADMAP_ZH.md) · [01 NPU、流控与调频](docs/architecture/01-zx279133-npu-sqm-cpufreq.md) · [IPsec SEC 硬件加速指南](docs/IPSEC_SEC_OFFLOAD_GUIDE_ZH.md) |
 | 无线与漫游 | [mt76 驱动](package/kernel/mt76/) · [Wi-Fi 7 开关](docs/WIFI7_SWITCHES_ZH.md) · [MLO 与 Mesh](docs/WIFI7_MLO_MESH_GUIDE_ZH.md) · [无线实测](docs/G100_WIFI_VALIDATION_ZH.md) · [02 无线卸载](docs/architecture/02-mt7993-woe-ps-and-wifi7-mlo.md) · [04 FTTR 漫游](docs/architecture/04-fttr-roaming.md) |
 | 光口与控制面 | [Rust 核心 (`ferro-apid` / `zte-core`)](package/zte/zte-rs/) · [原生前端 (`ferro-web`)](package/zte/ferro-web/) · [光猫功能验证](docs/PON_VALIDATION_ZH.md) · [03 Mini-OLT 与 10G-EPON](docs/architecture/03-zx279201-miniolt-and-10gepon.md) · [05 历史 LuCI 入口](docs/architecture/05-luci-single-entry-and-quickstart-card.md) · [09 多拨与页面审计](docs/architecture/09-multidial-and-ui-audit-zh.md) · [10 FTTR 发布报告](docs/architecture/10-fttr-zx279201-gm232-release-zh.md) · [11 上行 BWmap 授权](docs/architecture/11-upstream-bwmap-grant-and-rc-verification-zh.md) · [12 历史前端/rpcd Review](docs/architecture/12-frontend-rpcd-release-review-zh.md) |
 | 升级与架构 | [07 OTA 接口](docs/architecture/07-zte-ota-api.md) · [08 升级、签名与遥测](docs/architecture/08-upgrade-and-telemetry-contracts.md) · [升级保留用户插件](docs/architecture/15-user-packages-preserve-zh.md) · [补丁与软件包索引](docs/architecture/PATCH-INDEX.md) |
@@ -94,15 +94,15 @@ npu-qos flow --help
 
 项目基于 [OpenWrt](https://openwrt.org/)、[iStoreOS](https://github.com/istoreos/istoreos) 和 [ZWRT](https://github.com/fxfall/ZWRT)。感谢 [Allen-1002](https://github.com/Allen-1002)、[mayipashu](https://github.com/mayipashu)、[568379030](https://github.com/568379030) 等社区贡献者对平台、FTTR、物理 WAN 与 Wi-Fi 转发的贡献。项目按 [GPL-2.0-only](COPYING) 发布，各组件遵循各自许可。
 
-[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v6.1.1
-[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/SHA256SUMS.txt
-[bridge]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/FerroOS-G100-17N3-6.1.1-256M-ota-bridge.bin
-[n3-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/FerroOS-G100-17N3-6.1.1.bin
-[n3-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/FerroOS-G100-17N3-6.1.1-transit.itb
-[n3-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/FerroOS-G100-17N3-6.1.1.manifest
-[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/FerroOS-G100-17N6-6.1.1-transit.itb
-[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/FerroOS-G100-17N6-6.1.1.bin
-[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.1/FerroOS-G100-17N6-6.1.1.manifest
-[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.1.1/packages.adb
+[release]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/tag/v6.1.3
+[sums]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/SHA256SUMS.txt
+[bridge]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3-256M-ota-bridge.bin
+[n3-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3.bin
+[n3-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3-transit.itb
+[n3-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N3-6.1.3.manifest
+[n6-ram]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N6-6.1.3-transit.itb
+[n6-bin]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N6-6.1.3.bin
+[n6-pkgs]: https://github.com/Heroicus/ZWRT-G100S-17N3/releases/download/v6.1.3/FerroOS-G100-17N6-6.1.3.manifest
+[kmods]: https://heroicus.github.io/ZWRT-G100S-17N3/kmods/v6.1.3/packages.adb
 [ota]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json
 [ota-sig]: https://heroicus.github.io/ZWRT-G100S-17N3/ota/latest.json.sig
