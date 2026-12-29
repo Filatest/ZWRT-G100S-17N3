@@ -479,8 +479,17 @@ do_prepare() {
 	check_local_images
 	do_verify_backup
 	record="$BACKUP_DIR/stock-info.txt"
-	[ -r "$record" ] && [ "$(flash_kind "$record" "$record")" = winbond ] ||
-		die "Stage 1 requires a Winbond ef,aa,22 stock backup; HYF2GQ4UTACAE is read-only"
+	backup_kind="$(flash_kind "$record" "$record" 2>/dev/null || true)"
+	case "$backup_kind" in
+	winbond)
+		HYF_WRITE=0 ;;
+	heyang)
+		[ "${G100P_HYF_WRITE:-0}" = 1 ] ||
+			die "HYF2GQ4UTACAE is experimental; export G100P_HYF_WRITE=1 after read-only validation"
+		HYF_WRITE=1 ;;
+	*)
+		die "Stage 1 requires a 256M G100P stock backup (Winbond ef,aa,22 or HYF2GQ4UTACAE)" ;;
+	esac
 	tool="${FW_DIR}/mtd_write_strict"
 	[ -f "$tool" ] || die "Missing static aarch64 helper: ${tool}"
 	[ "$(magic4_hex "$tool")" = "7f454c46" ] || die "mtd_write_strict is not an ELF binary"
@@ -519,6 +528,7 @@ ENV0_SHA=${ENV0_SHA}
 TOOL_SHA=${TOOL_SHA}
 ENV_OFF=${ENV_ABS_OFF}
 ENV_LEN=${ENV_LEN}
+HYF_WRITE=${HYF_WRITE}
 EOF
 		cat <<'EOF'
 W=/tmp/g100p-s1
@@ -529,7 +539,9 @@ echo "[CHECK] board / flash / slot preconditions"
 EOF
 		emit_flash_check
 		cat <<'EOF'
-[ "$kind" = winbond ] || die "HYF2GQ4UTACAE: read-only; no stage 1 or env writes"
+[ "$kind" = winbond ] || { [ "$kind" = heyang ] && [ "$HYF_WRITE" = 1 ]; } ||
+	die "HYF2GQ4UTACAE: read-only; no stage 1 or env writes (host must run --prepare with G100P_HYF_WRITE=1)"
+[ "$kind" != heyang ] || export G100P_HYF_WRITE=1
 grep -q '^mtd0: 10000000 00020000 "whole flash"$' /proc/mtd || die "not 256 MiB / 128 KiB PEB"
 EOF
 		emit_find_mtd_helper
@@ -610,8 +622,15 @@ do_stage2() {
 	[ -z "$ubi" ] || die "UBI already attached (${ubi}) in RAM transit mode; refusing"
 	# The 256M transit image is shared. A matching board name/geometry
 	# alone does not imply that this NAND is writable.
-	ssh_run 'dmesg | grep -Fq "Winbond SPI NAND was found." || exit 1
-	for n in 1 7 8; do
+	if ssh_run 'dmesg | grep -Fq "Winbond SPI NAND was found."'; then
+		:
+	elif [ "${G100P_HYF_WRITE:-0}" = 1 ] && \
+	     ssh_run 'dmesg | grep -Fq "HeYangTek HYF2GQ4UTACAE SPI NAND was found."'; then
+		info "HYF2GQ4UTACAE write mode enabled by G100P_HYF_WRITE=1."
+	else
+		die "Read-only or unidentified flash: refusing stage 2 before upload and format (HYF2GQ4UTACAE needs G100P_HYF_WRITE=1)"
+	fi
+	ssh_run 'for n in 1 7 8; do
 		flags="$(cat "/sys/class/mtd/mtd$n/flags")" || exit 1
 		[ -n "$flags" ] && [ "$((flags & 0x400))" -ne 0 ] || exit 1
 	done' || die "Read-only or unidentified flash: refusing stage 2 before upload and format"

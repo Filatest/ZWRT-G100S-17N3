@@ -1,0 +1,41 @@
+name: Build G100P-17N3 256M HYF firmware
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h .
+          free -h
+
+      - name: Build 256M G100P HYF images
+        run: |
+          ./tools/g100s-17n3/build-g100p-256m.sh --deps -j 4
+
+      - name: Show artifacts
+        if: always()
+        run: |
+          ls -lh out-g100p-256m 2>/dev/null || true
+          cat out-g100p-256m/SHA256SUMS.txt 2>/dev/null || true
+
+      - name: Upload firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g100p-256m-hyf-out
+          path: out-g100p-256m/
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
