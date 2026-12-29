@@ -85,11 +85,18 @@ make download -j"$JOBS"
 make -j"$JOBS" || make -j1 V=s
 
 BIN="$TOPDIR/bin/targets/zte/zx279133"
-BUILD="istoreos-zte-zx279133-${DEV}"
+BUILD_BASE="zte-zx279133-${DEV}"
 ASSET="G100SP-17N3-256M"
 SYSUP="$ASSET-sysupgrade.bin"
 TRANSIT="$ASSET-transit.itb"
-[ -f "$BIN/$BUILD-squashfs-sysupgrade.bin" ] || { echo "Missing $BUILD-squashfs-sysupgrade.bin" >&2; ls "$BIN" >&2; exit 1; }
+BUILD=""
+for prefix in ferroos istoreos; do
+	if [ -f "$BIN/${prefix}-${BUILD_BASE}-squashfs-sysupgrade.bin" ]; then
+		BUILD="${prefix}-${BUILD_BASE}"
+		break
+	fi
+done
+[ -n "$BUILD" ] || { echo "Missing ${BUILD_BASE}-squashfs-sysupgrade.bin" >&2; ls "$BIN" >&2; exit 1; }
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
