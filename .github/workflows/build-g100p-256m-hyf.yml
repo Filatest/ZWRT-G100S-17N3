@@ -20,6 +20,9 @@ jobs:
           df -h .
           free -h
 
+      - name: Install Rust musl target
+        run: rustup target add aarch64-unknown-linux-musl
+
       - name: Build 256M G100P HYF images
         run: |
           ./tools/g100s-17n3/build-g100p-256m.sh --deps -j 4
