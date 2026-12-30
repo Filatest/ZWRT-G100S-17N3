@@ -62,7 +62,7 @@ define Build/Compile
 		PATH="$(HOME)/.cargo/bin:$(PATH)" \
 		STAGING_DIR="$(STAGING_DIR)" \
 		CARGO_TARGET_DIR="$(PKG_BUILD_DIR)/target" \
-		$(RUST_LINKER_VAR)="$(TARGET_CC)" \
+		$(RUST_LINKER_VAR)="$(lastword $(TARGET_CC))" \
 		RUSTFLAGS="-C target-feature=-crt-static -C force-unwind-tables=no -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--as-needed -C link-arg=-Wl,--no-eh-frame-hdr" \
 		cargo build --release --offline --locked -p zte-core-bin --no-default-features --features production,ferro-api \
 			--manifest-path $(PKG_BUILD_DIR)/zte-rs/Cargo.toml \
