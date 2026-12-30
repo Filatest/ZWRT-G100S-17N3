@@ -12,6 +12,7 @@ jobs:
     timeout-minutes: 350
     env:
       PYTHONDONTWRITEBYTECODE: '1'
+      CCACHE_MAXSIZE: '4G'
     defaults:
       run:
         shell: bash
@@ -48,6 +49,16 @@ jobs:
       - name: Install Rust musl target
         run: rustup target add aarch64-unknown-linux-musl
 
+      - name: Restore OpenWrt downloads and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+            .ccache
+          key: openwrt-dl-ccache-${{ github.run_id }}
+          restore-keys: |
+            openwrt-dl-ccache-
+
       - name: Configure unified profiles
         run: |
           set -euo pipefail
@@ -64,7 +75,10 @@ jobs:
           printf 'CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT="%s"\n' "$go_root" > "$RUNNER_TEMP/go.config"
           tools/g100s-17n3/prepare-dual-profile.sh "$RUNNER_TEMP/g100.config" "$RUNNER_TEMP/go.config"
           cp "$RUNNER_TEMP/g100.config" .config
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
           make defconfig
+          grep -Fxq 'CONFIG_DEVEL=y' .config || echo 'CONFIG_DEVEL=y' >> .config
+          grep -Fxq 'CONFIG_CCACHE=y' .config || echo 'CONFIG_CCACHE=y' >> .config
           for option in SIGNED_PACKAGES SIGNATURE_CHECK USE_APK TARGET_MULTI_PROFILE \
                         TARGET_ROOTFS_INITRAMFS TARGET_ROOTFS_INITRAMFS_SEPARATE \
                         TARGET_INITRAMFS_COMPRESSION_XZ PACKAGE_kmod-zte-zx279201 \
